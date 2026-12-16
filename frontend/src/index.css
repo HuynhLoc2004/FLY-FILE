@@ -4768,8 +4768,7 @@ body,
 
 @supports (content-visibility: auto) {
   .home-tools-section,
-  .home-flow-section,
-  .tool-workspace {
+  .home-flow-section {
     content-visibility: auto;
     contain-intrinsic-size: 760px;
   }
@@ -5252,13 +5251,20 @@ body {
    MOBILE HIGH-PERFORMANCE & NATIVE SMOOTH SCROLL OPTIMIZATION
    ============================================================ */
 @media (max-width: 991px), ((hover: none) and (pointer: coarse)) {
-  /* 1. Switch to native window / document scrolling for 120fps hardware acceleration */
-  html,
+  /* 1. Switch to native document scrolling while keeping sticky header working */
+  html {
+    height: auto !important;
+    min-height: 100% !important;
+    overflow-x: clip !important;
+    overflow-y: visible !important;
+    scroll-behavior: auto !important;
+  }
+
   body {
     height: auto !important;
     min-height: 100% !important;
-    overflow-x: hidden !important;
-    overflow-y: auto !important;
+    overflow-x: clip !important;
+    overflow-y: visible !important;
     -webkit-overflow-scrolling: touch !important;
     scroll-behavior: auto !important;
     background-attachment: scroll !important;
@@ -5294,7 +5300,6 @@ body {
     background: #090d16 !important;
     border-bottom: 1px solid rgba(255, 255, 255, 0.08) !important;
     box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25) !important;
-    transform: translateZ(0);
   }
 
   /* 3. Strip expensive SVG turbulence filters, orbits, but keep panel & layout */
@@ -5433,15 +5438,24 @@ body {
     display: none !important;
   }
 
-  /* 6. Mobile Tool Workspace and Dropzone */
-  .tool-workspace {
-    padding: 24px 14px 44px !important;
-    min-height: calc(100svh - 60px) !important;
+  /* 6. Mobile Tool Workspace and Dropzone: safe vertical centering with even top/bottom spacing */
+  .tool-workspace:where(:not(.split-tool-workspace):not(:has(.pdf-word-result-workspace)):not(:has(.word-pdf-result-workspace))) {
+    padding: 20px 14px 28px !important;
+    min-height: calc(100svh - 68px) !important;
+    display: flex !important;
+    flex-direction: column !important;
+    align-items: center !important;
     justify-content: flex-start !important;
   }
 
+  .tool-workspace > .tool-page-container,
+  .tool-workspace > .dropzone,
+  .tool-workspace > .translate-dropzone {
+    margin-block: auto !important;
+  }
+
   .tool-page-header {
-    margin-bottom: 18px !important;
+    margin-bottom: 16px !important;
   }
 
   .tool-page-badge {
@@ -5465,8 +5479,15 @@ body {
   .dropzone {
     max-width: 100% !important;
     height: auto !important;
-    min-height: 230px !important;
-    padding: 24px 14px !important;
+    min-height: clamp(200px, 30svh, 260px) !important;
+    padding: 22px 14px !important;
+    border-radius: 14px !important;
+  }
+
+  .tool-workspace > .translate-dropzone {
+    width: 100% !important;
+    min-height: clamp(230px, 38svh, 340px) !important;
+    padding: 24px 16px !important;
     border-radius: 14px !important;
   }
 
@@ -5595,6 +5616,70 @@ body {
 
   .file-hero-panel {
     left: 60%;
+  }
+}
+
+/* Tool pages desktop/laptop layout: fit entire upload workspace inside one viewport without clipping top icon */
+@media (min-width: 992px) {
+  .tool-workspace:where(:not(.split-tool-workspace):not(:has(.pdf-word-result-workspace)):not(:has(.word-pdf-result-workspace))) {
+    flex: 1 0 auto;
+    min-height: calc(100dvh - 102px);
+    padding: clamp(16px, 2.6dvh, 34px) 24px;
+    justify-content: flex-start;
+  }
+
+  .tool-workspace > .tool-page-container,
+  .tool-workspace > .dropzone,
+  .tool-workspace > .translate-dropzone {
+    margin-block: auto;
+  }
+
+  .tool-page-header {
+    margin-bottom: clamp(12px, 2dvh, 22px);
+  }
+
+  .tool-page-badge {
+    width: clamp(46px, 5.8dvh, 58px);
+    height: clamp(46px, 5.8dvh, 58px);
+    border-radius: 16px;
+    margin-bottom: clamp(8px, 1.3dvh, 14px);
+  }
+
+  .tool-page-title {
+    font-size: clamp(22px, 3.2vw, 32px);
+    margin: 0 0 6px;
+  }
+
+  .tool-page-container .dropzone,
+  .tool-workspace > .dropzone {
+    height: auto;
+    min-height: clamp(205px, 33dvh, 360px);
+    padding: clamp(20px, 3dvh, 38px) 24px;
+  }
+
+  .dropzone-icon {
+    margin-bottom: clamp(10px, 1.8dvh, 18px);
+  }
+
+  .dropzone-btn {
+    margin-bottom: clamp(10px, 1.8dvh, 18px);
+  }
+
+  .tool-page-trust-row {
+    margin-top: clamp(12px, 2dvh, 22px);
+  }
+
+  .tool-workspace > .translate-dropzone {
+    width: min(760px, 100%);
+    min-height: clamp(260px, 46dvh, 420px);
+    padding: clamp(22px, 3.4dvh, 42px) 24px;
+    border-radius: 18px;
+  }
+}
+
+@media (max-width: 640px) {
+  .tool-workspace:where(:not(.split-tool-workspace):not(:has(.pdf-word-result-workspace)):not(:has(.word-pdf-result-workspace))) {
+    min-height: calc(100svh - 60px) !important;
   }
 }
 

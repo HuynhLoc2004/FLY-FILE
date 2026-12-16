@@ -22,6 +22,7 @@ const Layout = ({ children }) => {
   const [menuOpen, setMenuOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const [showScrollTop, setShowScrollTop] = useState(false);
+  const mainContentRef = useRef(null);
   const moreMenuRef = useRef(null);
   const searchValue = new URLSearchParams(location.search).get('q') || '';
 
@@ -30,8 +31,14 @@ const Layout = ({ children }) => {
       setMenuOpen(false);
       setMoreOpen(false);
     });
+    if (!location.hash) {
+      if (mainContentRef.current) {
+        mainContentRef.current.scrollTop = 0;
+      }
+      window.scrollTo(0, 0);
+    }
     return () => window.cancelAnimationFrame(frameId);
-  }, [location.pathname]);
+  }, [location.pathname, location.hash]);
 
   useEffect(() => {
     if (!moreOpen) return undefined;
@@ -58,14 +65,14 @@ const Layout = ({ children }) => {
   }, [moreOpen]);
 
   useEffect(() => {
+    const mainContent = mainContentRef.current;
     const handleScroll = () => {
-      const top = window.scrollY || document.documentElement.scrollTop || document.querySelector('.main-content')?.scrollTop || 0;
+      const top = window.scrollY || document.documentElement.scrollTop || mainContent?.scrollTop || 0;
       setShowScrollTop(top > 240);
     };
 
     handleScroll();
     window.addEventListener('scroll', handleScroll, { passive: true });
-    const mainContent = document.querySelector('.main-content');
     if (mainContent) mainContent.addEventListener('scroll', handleScroll, { passive: true });
 
     return () => {
@@ -86,7 +93,7 @@ const Layout = ({ children }) => {
 
   return (
     <div className="app-container">
-      <div className="main-content">
+      <div className="main-content" ref={mainContentRef}>
         <header className={`top-header ${menuOpen ? 'menu-open' : ''}`}>
           <div className="top-header-brand-block">
             <NavLink to="/" className="top-header-logo" aria-label="Fly FILE">
@@ -219,7 +226,7 @@ const Layout = ({ children }) => {
         aria-label="Lên đầu trang"
         onClick={() => {
           window.scrollTo({ top: 0, behavior: 'smooth' });
-          document.querySelector('.main-content')?.scrollTo({ top: 0, behavior: 'smooth' });
+          mainContentRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
         }}
       >
         <ArrowUp size={20} strokeWidth={2.4} />
