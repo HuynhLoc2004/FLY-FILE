@@ -1,13 +1,61 @@
 import { useEffect, useState, useRef } from 'react';
-import { renderAsync } from 'docx-preview';
+import { parseAsync, renderDocument } from 'docx-preview';
 import {
   FileText, Download, RefreshCw, Loader2,
   AlertCircle, UploadCloud, CheckCircle2, Eye,
 } from 'lucide-react';
-import { API_URL, apiFetch, formatErrorMessage } from '../config/api';
+import { formatErrorMessage } from '../config/api';
+import { runQueuedConversionJob } from '../utils/conversionJob';
 import ProcessingModal from './ProcessingModal';
 
 const DOCX_CONTENT_TYPE = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+
+/**
+ * docx-preview's default `ignoreLastRenderedPageBreak: true` turns every OOXML
+ * section break (including continuous 1-col / 2-col transitions) into a full
+ * blank-looking page card. Turning it off and translating only actual non-
+ * continuous section boundaries into page breaks keeps multi-column sections on
+ * the same page while preserving real page breaks between pages.
+ */
+function prepareDocxPagesForPreview(parsedDoc) {
+  const children = parsedDoc?.documentPart?.body?.children;
+  const bodyProps = parsedDoc?.documentPart?.body?.props;
+  if (!Array.isArray(children) || !children.length) return;
+
+  const sectionParagraphs = children.filter(
+    (el) => el?.type === 'paragraph' && el.sectionProps
+  );
+  if (!sectionParagraphs.length) return;
+
+  const hasExplicitPageBreak = (paragraph) =>
+    Array.isArray(paragraph.children) &&
+    paragraph.children.some(
+      (run) =>
+        Array.isArray(run?.children) &&
+        run.children.some((item) => item?.type === 'break' && item.break === 'page')
+    );
+
+  sectionParagraphs.forEach((paragraph, idx) => {
+    const bodyIndex = children.indexOf(paragraph);
+    if (bodyIndex === -1 || bodyIndex >= children.length - 1) return;
+
+    const nextSectProps =
+      idx + 1 < sectionParagraphs.length
+        ? sectionParagraphs[idx + 1].sectionProps
+        : bodyProps;
+    const nextType = nextSectProps?.type;
+    const startsNewPage = nextType !== 'continuous' && nextType !== 'nextColumn';
+    if (!startsNewPage || hasExplicitPageBreak(paragraph)) return;
+
+    if (!Array.isArray(paragraph.children)) {
+      paragraph.children = [];
+    }
+    paragraph.children.push({
+      type: 'run',
+      children: [{ type: 'break', break: 'page' }],
+    });
+  });
+}
 
 
 const PdfToWordWorkspace = () => {
@@ -23,9 +71,16 @@ const PdfToWordWorkspace = () => {
   const [previewError, setPreviewError] = useState('');
   const inputRef = useRef(null);
   const previewRef = useRef(null);
+  const abortControllerRef = useRef(null);
+
+  useEffect(() => () => {
+    abortControllerRef.current?.abort();
+  }, []);
 
   useEffect(() => {
     if (status !== 'done' || !resultBlob || !previewRef.current) return undefined;
+
+    document.querySelector('.main-content')?.scrollTo({ top: 0, behavior: 'auto' });
 
     let cancelled = false;
     const container = previewRef.current;
@@ -33,18 +88,35 @@ const PdfToWordWorkspace = () => {
     setPreviewStatus('loading');
     setPreviewError('');
 
-    renderAsync(resultBlob, container, container, {
+    const previewOptions = {
       className: 'docx',
       inWrapper: true,
       breakPages: true,
+      ignoreLastRenderedPageBreak: false,
       ignoreWidth: false,
       ignoreHeight: false,
       ignoreFonts: false,
       renderHeaders: true,
       renderFooters: true,
-    })
+      useBase64URL: true,
+    };
+
+    parseAsync(resultBlob, previewOptions)
+      .then((parsedDoc) => {
+        if (cancelled) return undefined;
+        prepareDocxPagesForPreview(parsedDoc);
+        return renderDocument(parsedDoc, container, container, previewOptions);
+      })
       .then(() => {
-        if (!cancelled) setPreviewStatus('ready');
+        if (cancelled) return;
+        container.querySelectorAll('section.docx').forEach((sec) => {
+          const hasText = Boolean(sec.textContent?.replace(/\u00a0/g, '').trim());
+          const hasVisual = Boolean(sec.querySelector('img, svg, canvas, table'));
+          if (!hasText && !hasVisual) {
+            sec.remove();
+          }
+        });
+        setPreviewStatus('ready');
       })
       .catch((error) => {
         if (cancelled) return;
@@ -71,49 +143,34 @@ const PdfToWordWorkspace = () => {
   // ── convert ─────────────────────────────────────────────────────────────────
   const convert = async (f) => {
     if (!f || !isPdf(f)) return;
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
     setFile(f);
     setStatus('loading');
-    setProgress(0);
+    setProgress(2);
+    setLoadingStep('Đang tải file lên hàng đợi xử lý...');
     setErrorMsg('');
 
-    let p = 0;
-    const steps = [
-      { t: 20, msg: 'Đang phân tích cấu trúc PDF...' },
-      { t: 50, msg: 'Đang nhận diện bảng biểu và định dạng...' },
-      { t: 80, msg: 'Đang tạo file Word...' },
-      { t: 98, msg: 'Hoàn thiện tài liệu...' },
-    ];
-    const timer = setInterval(() => {
-      if (p < 25) p += Math.floor(Math.random() * 6) + 4;
-      else if (p < 70) p += Math.floor(Math.random() * 3) + 1;
-      else if (p < 97) p += 1;
-      if (p > 97) p = 97;
-      setProgress(p);
-      setLoadingStep((steps.find(s => p < s.t) || steps[3]).msg);
-    }, 200);
-
     try {
-      const fd = new FormData();
-      fd.append('file', f);
-      const res = await apiFetch(`${API_URL}/api/pdf-to-word`, { method: 'POST', body: fd });
-      clearInterval(timer);
-      if (!res.ok) {
-        const responseText = await res.text();
-        let detail = responseText;
-        try { detail = JSON.parse(responseText).detail || responseText; } catch { /* plain-text server error */ }
-        throw new Error(detail || `Chuyển đổi thất bại (HTTP ${res.status})`);
-      }
-      const blob = await res.blob();
-      const contentType = res.headers.get('content-type') || blob.type;
-      if (!blob.size || !contentType.toLowerCase().includes(DOCX_CONTENT_TYPE)) {
-        throw new Error('Máy chủ không trả về file Word hợp lệ. Vui lòng thử lại.');
-      }
+      const blob = await runQueuedConversionJob({
+        enqueuePath: '/api/pdf-to-word/jobs',
+        file: f,
+        expectedMimeSubstring: DOCX_CONTENT_TYPE,
+        signal: controller.signal,
+        onProgress: ({ progress: pct, message }) => {
+          setProgress(pct);
+          if (message) setLoadingStep(message);
+        },
+      });
       setResultBlob(blob);
       setResultName(f.name.replace(/\.pdf$/i, '') + '.docx');
       setProgress(100);
-      setTimeout(() => setStatus('done'), 350);
+      setLoadingStep('Hoàn thành 100%!');
+      setTimeout(() => setStatus('done'), 300);
     } catch (err) {
-      clearInterval(timer);
+      if (controller.signal.aborted) return;
       setErrorMsg(formatErrorMessage(err));
       setStatus('error');
     }

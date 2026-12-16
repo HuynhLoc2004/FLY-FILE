@@ -1,9 +1,9 @@
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel
-import io, json, os, logging, traceback
+import asyncio, io, json, os, logging, traceback
 
 try:
     from dotenv import load_dotenv
@@ -18,6 +18,7 @@ from services.pdf_compressor import compress_pdf
 from services.pdf_page_merger import merge_pages_by_manifest
 from services.pdf_to_word import convert_pdf_bytes_to_docx_bytes, parse_pdf_to_blocks, build_docx_from_blocks
 from services.word_to_pdf import convert_word_bytes_to_pdf_bytes
+from services.job_queue import conversion_queue
 from services.translation import build_docx_from_translation
 from services.translation.html_extractor import pdf_to_html_pages
 
@@ -49,9 +50,15 @@ async def build_info():
     return {
         "status": "ok",
         "service": "Fly FILE API",
-        "version": "v2.5.2",
+        "version": "v2.6.0",
         "deployment": "production",
-        "features": ["two-column-reading-order", "full-width-header", "image-preservation", "exact-5-page-ieee-flow", "compact-tables"]
+        "features": [
+            "queued-sse-conversion",
+            "multi-page-pdf-to-word",
+            "offline-ocr-vie-eng",
+            "libreoffice-word-to-pdf",
+            "direct-xml-word-fallback",
+        ]
     }
 
 # CORS configuration
@@ -486,6 +493,135 @@ async def api_translate_pdf_download_edited_docx(request: DownloadEditedRequest)
 
 
 
+DOCX_MIME_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+
+def _format_sse_event(event_name: str, payload: dict) -> str:
+    return f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def _enqueue_response(job) -> JSONResponse:
+    return JSONResponse(
+        status_code=202,
+        content={
+            **job.snapshot(),
+            "events_url": f"/api/jobs/{job.job_id}/events",
+            "status_url": f"/api/jobs/{job.job_id}",
+            "download_url": f"/api/jobs/{job.job_id}/download",
+        },
+    )
+
+
+@app.post("/api/pdf-to-word/jobs")
+async def api_pdf_to_word_enqueue(file: UploadFile = File(...)):
+    filename = file.filename or "document.pdf"
+    if not filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Vui lòng chọn file có định dạng PDF.")
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="File PDF trống.")
+    if not content.lstrip().startswith(b"%PDF-"):
+        raise HTTPException(status_code=400, detail="File tải lên không phải là PDF hợp lệ.")
+
+    base_name = filename.rsplit(".", 1)[0]
+
+    def _run(progress_cb):
+        docx_bytes = convert_pdf_bytes_to_docx_bytes(content, progress_callback=progress_cb)
+        return docx_bytes, DOCX_MIME_TYPE, f"{base_name}.docx"
+
+    job = conversion_queue.enqueue("pdf-to-word", filename, _run)
+    return _enqueue_response(job)
+
+
+@app.post("/api/word-to-pdf/jobs")
+async def api_word_to_pdf_enqueue(file: UploadFile = File(...)):
+    filename = file.filename or "document.docx"
+    lower_name = filename.lower()
+    if not (lower_name.endswith(".docx") or lower_name.endswith(".doc")):
+        raise HTTPException(status_code=400, detail="Vui lòng chọn file Word định dạng .docx hoặc .doc.")
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="File Word trống.")
+
+    base_name = filename.rsplit(".", 1)[0]
+
+    def _run(progress_cb):
+        pdf_bytes = convert_word_bytes_to_pdf_bytes(
+            content,
+            filename=filename,
+            progress_callback=progress_cb,
+        )
+        return pdf_bytes, "application/pdf", f"{base_name}.pdf"
+
+    job = conversion_queue.enqueue("word-to-pdf", filename, _run)
+    return _enqueue_response(job)
+
+
+@app.get("/api/jobs/{job_id}")
+async def api_get_conversion_job(job_id: str):
+    job = conversion_queue.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ chuyển đổi hoặc tác vụ đã hết hạn.")
+    return job.snapshot()
+
+
+@app.get("/api/jobs/{job_id}/events")
+async def api_stream_conversion_job_events(job_id: str, request: Request):
+    loop = asyncio.get_running_loop()
+    initial_snapshot, async_q = conversion_queue.subscribe(job_id, loop)
+    if initial_snapshot is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ chuyển đổi hoặc tác vụ đã hết hạn.")
+
+    async def event_stream():
+        try:
+            yield _format_sse_event("state", initial_snapshot)
+            if initial_snapshot["status"] in ("completed", "failed"):
+                yield _format_sse_event(initial_snapshot["status"], initial_snapshot)
+                return
+
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    event_name, payload = await asyncio.wait_for(async_q.get(), timeout=12.0)
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+                    continue
+
+                yield _format_sse_event(event_name, payload)
+                if event_name in ("completed", "failed"):
+                    break
+        finally:
+            conversion_queue.unsubscribe(job_id, async_q)
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.get("/api/jobs/{job_id}/download")
+async def api_download_conversion_job(job_id: str):
+    job = conversion_queue.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy file kết quả hoặc tác vụ đã hết hạn.")
+    if job.status == "failed":
+        raise HTTPException(status_code=400, detail=job.error or "Tác vụ chuyển đổi thất bại.")
+    if job.status != "completed" or job.result_bytes is None:
+        raise HTTPException(status_code=409, detail="Tài liệu đang được chuyển đổi, vui lòng chờ hoàn tất.")
+
+    return StreamingResponse(
+        io.BytesIO(job.result_bytes),
+        media_type=job.media_type,
+        headers={"Content-Disposition": make_safe_filename_header(job.output_filename)},
+    )
+
+
 @app.post("/api/pdf-to-word")
 async def api_pdf_to_word(file: UploadFile = File(...)):
     try:
@@ -846,14 +982,16 @@ async def api_images_to_pdf(files: list[UploadFile] = File(...)):
 # ── Word → PDF ────────────────────────────────────────────────────────────────
 @app.post("/api/word-to-pdf")
 async def api_word_to_pdf(file: UploadFile = File(...)):
-    """Convert DOCX to PDF with embedded Vietnamese fonts and adaptive pages."""
+    """Convert DOCX/DOC to PDF preserving layout, fonts, and multi-page structure."""
     try:
         content = await file.read()
-        if not (file.filename or "").lower().endswith(".docx"):
-            raise HTTPException(status_code=400, detail="Vui lòng chọn file Word định dạng .docx.")
-        pdf_bytes = await run_in_threadpool(convert_word_bytes_to_pdf_bytes, content)
+        filename = file.filename or "document.docx"
+        lower_name = filename.lower()
+        if not (lower_name.endswith(".docx") or lower_name.endswith(".doc")):
+            raise HTTPException(status_code=400, detail="Vui lòng chọn file Word định dạng .docx hoặc .doc.")
+        pdf_bytes = await run_in_threadpool(convert_word_bytes_to_pdf_bytes, content, filename)
 
-        base = (file.filename or "document").rsplit(".", 1)[0]
+        base = filename.rsplit(".", 1)[0]
         return StreamingResponse(
             io.BytesIO(pdf_bytes),
             media_type="application/pdf",
@@ -861,7 +999,10 @@ async def api_word_to_pdf(file: UploadFile = File(...)):
         )
     except HTTPException:
         raise
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
+        logger.exception("Word to PDF conversion failed for %s", file.filename)
         raise HTTPException(status_code=500, detail=str(e))
 
 

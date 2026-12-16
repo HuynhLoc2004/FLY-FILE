@@ -4,7 +4,7 @@ ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PORT=8000
 
-# Install system dependencies required for WeasyPrint, PyMuPDF, Pillow, LibreOffice, fonts, etc.
+# Install system dependencies required for LibreOffice, Tesseract OCR (vie+eng), WeasyPrint, PyMuPDF, and fonts.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     libpango-1.0-0 \
@@ -14,11 +14,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     shared-mime-info \
     curl \
     libreoffice-writer \
+    tesseract-ocr \
+    tesseract-ocr-vie \
     libgl1 \
     libglib2.0-0 \
     fonts-noto \
     fonts-dejavu \
     fonts-liberation \
+    fonts-crosextra-carlito \
+    fonts-crosextra-caladea \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

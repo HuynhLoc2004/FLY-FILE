@@ -1,8 +1,8 @@
 import { useState, useRef, useEffect } from 'react';
 import { Upload, Download, RefreshCw, FileOutput, AlertCircle, Eye, FileWarning } from 'lucide-react';
-import { API_URL, apiFetch, formatErrorMessage } from '../config/api';
+import { formatErrorMessage } from '../config/api';
+import { runQueuedConversionJob } from '../utils/conversionJob';
 import ProcessingModal from './ProcessingModal';
-import { useProcessingProgress } from '../hooks/useProcessingProgress';
 
 
 const WordToPdfWorkspace = ({ initialFiles, onCancel }) => {
@@ -12,20 +12,11 @@ const WordToPdfWorkspace = ({ initialFiles, onCancel }) => {
   const [resultBlob, setResultBlob] = useState(null);
   const [resultUrl, setResultUrl] = useState(null);
   const [resultFilename, setResultFilename] = useState('');
+  const [progress, setProgress] = useState(0);
+  const [stepText, setStepText] = useState('');
   const inputRef = useRef(null);
   const hasStarted = useRef(false);
-
-  const {
-    progress,
-    stepText,
-    startProgress,
-    finishProgress,
-    resetProgress,
-  } = useProcessingProgress({
-    20: 'Đang đọc tài liệu Word & bóc tách văn bản...',
-    40: 'Đang định dạng font Unicode & tái tạo bảng biểu...',
-    70: 'Đang dựng các trang PDF và kiểm tra lề trang...',
-  });
+  const abortControllerRef = useRef(null);
 
   const isWord = file && /\.(docx?|doc)$/i.test(file.name);
 
@@ -48,24 +39,39 @@ const WordToPdfWorkspace = ({ initialFiles, onCancel }) => {
 
   const convert = async () => {
     if (!file || !isWord) return;
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
     setStatus('loading');
     setError('');
-    startProgress('Đang tải lên tài liệu Word...');
+    setProgress(2);
+    setStepText('Đang tải tài liệu Word lên hàng đợi...');
     try {
-      const form = new FormData();
-      form.append('file', file);
-      const res = await apiFetch(`${API_URL}/api/word-to-pdf`, { method: 'POST', body: form });
-      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || 'Lỗi chuyển đổi');
-      const blob = await res.blob();
+      const blob = await runQueuedConversionJob({
+        enqueuePath: '/api/word-to-pdf/jobs',
+        file,
+        expectedMimeSubstring: 'application/pdf',
+        signal: controller.signal,
+        onProgress: ({ progress: pct, message }) => {
+          setProgress(pct);
+          if (message) setStepText(message);
+        },
+      });
       const url = URL.createObjectURL(blob);
       setResultBlob(blob);
       setResultUrl(url);
       setResultFilename(file.name.replace(/\.(docx?|doc)$/i, '') + '.pdf');
-      finishProgress(() => {
+      setProgress(100);
+      setStepText('Hoàn thành 100%!');
+      setTimeout(() => {
+        document.querySelector('.main-content')?.scrollTo({ top: 0, behavior: 'auto' });
         setStatus('done');
-      });
+      }, 300);
     } catch (e) {
-      resetProgress();
+      if (controller.signal.aborted) return;
+      setProgress(0);
+      setStepText('');
       setError(formatErrorMessage(e));
       setStatus('error');
     }
@@ -76,16 +82,23 @@ const WordToPdfWorkspace = ({ initialFiles, onCancel }) => {
       hasStarted.current = true;
       convert();
     }
-    return () => { if (resultUrl) URL.revokeObjectURL(resultUrl); };
+    return () => {
+      abortControllerRef.current?.abort();
+      if (resultUrl) URL.revokeObjectURL(resultUrl);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const download = () => {
     if (!resultBlob) return;
+    const objectUrl = URL.createObjectURL(resultBlob);
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(resultBlob);
+    a.href = objectUrl;
     a.download = resultFilename;
+    document.body.appendChild(a);
     a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
   };
 
   // ── No file ──────────────────────────────────────────────────────────────────
@@ -136,7 +149,7 @@ const WordToPdfWorkspace = ({ initialFiles, onCancel }) => {
 
   // ── Done: topbar + PDF preview ───────────────────────────────────────────────
   if (status === 'done') return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
+    <div className="word-pdf-result-workspace" style={{ display: 'flex', flexDirection: 'column', height: '100%', width: '100%', minHeight: 0 }}>
 
       {/* Top bar */}
       <div style={{

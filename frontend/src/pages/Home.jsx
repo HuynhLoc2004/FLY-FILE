@@ -261,7 +261,6 @@ const Home = () => {
         onTouchEnd={handleTouchEnd}
       >
         <div className="file-hero-grain" />
-        <div className="file-hero-brand">Fly FILE</div>
         <div className="file-hero-ghost">FILE DESK</div>
         <div className="file-hero-orbit file-hero-orbit-one" />
         <div className="file-hero-orbit file-hero-orbit-two" />
