@@ -33,11 +33,13 @@ export async function runQueuedConversionJob({
     message: 'Đang tải file lên hàng đợi xử lý...',
   });
 
-  const enqueueRes = await apiFetch(`${API_URL}${enqueuePath}`, {
-    method: 'POST',
-    body: formData,
-    signal,
-  });
+  const enqueueRes = await apiFetch(
+    `${API_URL}${enqueuePath}`,
+    { method: 'POST', body: formData, signal },
+    2,
+    2500,
+    45000
+  );
 
   if (!enqueueRes.ok) {
     throw new Error(
@@ -52,7 +54,7 @@ export async function runQueuedConversionJob({
   const downloadUrl = `${API_URL}${jobMeta.download_url || `/api/jobs/${jobId}/download`}`;
 
   onProgress?.({
-    progress: Math.max(5, Number(jobMeta.progress) || 5),
+    progress: Math.min(95, Math.max(5, Number(jobMeta.progress) || 5)),
     message: jobMeta.message || 'Đang xếp hàng xử lý...',
     queuePosition: jobMeta.queue_position,
     currentPage: jobMeta.current_page,
@@ -66,7 +68,18 @@ export async function runQueuedConversionJob({
     signal,
   });
 
-  const downloadRes = await apiFetch(downloadUrl, { method: 'GET', signal });
+  onProgress?.({
+    progress: 97,
+    message: 'Đã xử lý xong, đang tải file kết quả...',
+  });
+
+  const downloadRes = await apiFetch(
+    downloadUrl,
+    { method: 'GET', signal },
+    2,
+    2000,
+    45000
+  );
   if (!downloadRes.ok) {
     throw new Error(
       await readErrorDetail(downloadRes, `Không thể tải kết quả (HTTP ${downloadRes.status})`)
@@ -129,18 +142,28 @@ function waitForJobCompletion({ eventsUrl, statusUrl, onProgress, signal }) {
 
     const applySnapshot = (snap) => {
       if (!snap || settled) return;
+      if (snap.status === 'completed') {
+        onProgress?.({
+          progress: 97,
+          message: 'Đã xử lý xong, đang tải file kết quả...',
+          queuePosition: 0,
+          currentPage: snap.current_page,
+          totalPages: snap.total_pages,
+        });
+        finishOk();
+        return;
+      }
+      if (snap.status === 'failed') {
+        finishErr(snap.error || snap.message);
+        return;
+      }
       onProgress?.({
-        progress: Number(snap.progress ?? 0),
+        progress: Math.min(96, Math.max(0, Number(snap.progress ?? 0))),
         message: snap.message || 'Đang xử lý...',
         queuePosition: snap.queue_position,
         currentPage: snap.current_page,
         totalPages: snap.total_pages,
       });
-      if (snap.status === 'completed') {
-        finishOk();
-      } else if (snap.status === 'failed') {
-        finishErr(snap.error || snap.message);
-      }
     };
 
     const startPollingFallback = () => {
@@ -152,7 +175,7 @@ function waitForJobCompletion({ eventsUrl, statusUrl, onProgress, signal }) {
       const pollOnce = async () => {
         if (settled) return;
         try {
-          const res = await apiFetch(statusUrl, { method: 'GET', signal }, 1, 1500);
+          const res = await apiFetch(statusUrl, { method: 'GET', signal }, 1, 1500, 12000);
           if (!res.ok) {
             finishErr(await readErrorDetail(res, `Mất trạng thái tác vụ (HTTP ${res.status})`));
             return;

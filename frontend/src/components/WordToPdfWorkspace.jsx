@@ -17,6 +17,7 @@ const WordToPdfWorkspace = ({ initialFiles, onCancel }) => {
   const inputRef = useRef(null);
   const hasStarted = useRef(false);
   const abortControllerRef = useRef(null);
+  const doneTimerRef = useRef(null);
 
   const isWord = file && /\.(docx?|doc)$/i.test(file.name);
 
@@ -64,10 +65,11 @@ const WordToPdfWorkspace = ({ initialFiles, onCancel }) => {
       setResultFilename(file.name.replace(/\.(docx?|doc)$/i, '') + '.pdf');
       setProgress(100);
       setStepText('Hoàn thành 100%!');
-      setTimeout(() => {
+      if (doneTimerRef.current) window.clearTimeout(doneTimerRef.current);
+      doneTimerRef.current = window.setTimeout(() => {
         document.querySelector('.main-content')?.scrollTo({ top: 0, behavior: 'auto' });
         setStatus('done');
-      }, 300);
+      }, 120);
     } catch (e) {
       if (controller.signal.aborted) return;
       setProgress(0);
@@ -83,6 +85,7 @@ const WordToPdfWorkspace = ({ initialFiles, onCancel }) => {
       convert();
     }
     return () => {
+      if (doneTimerRef.current) window.clearTimeout(doneTimerRef.current);
       abortControllerRef.current?.abort();
       if (resultUrl) URL.revokeObjectURL(resultUrl);
     };

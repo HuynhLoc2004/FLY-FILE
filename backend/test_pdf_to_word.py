@@ -2,12 +2,16 @@ import io
 from pathlib import Path
 import unittest
 from unittest.mock import patch
+import xml.etree.ElementTree as ET
+import zipfile
 
 import fitz
 from docx import Document
 from docx.oxml.ns import qn
 
 from services.pdf_to_word import (
+    _analyze_pdf_layout_lock,
+    _canonical_word_font,
     _clean_text,
     _sort_blocks_reading_order,
     _span_text_with_spacing,
@@ -252,6 +256,114 @@ class PdfToWordContentTests(unittest.TestCase):
         self.assertIn("Văn bản scan trang 1", joined)
         self.assertIn("Văn bản scan trang 2", joined)
         self.assertEqual(ocr_calls, 2)
+
+    def test_two_column_with_right_table_stays_separated_and_rejoins_hyphens(self):
+        pdf = fitz.open()
+        p1 = pdf.new_page(width=595, height=842)
+        p1.insert_textbox(
+            (48, 42, 547, 115),
+            "Development of a 360 Virtual Heritage Sys-\ntem for Museum Tours",
+            fontsize=15,
+            align=1,
+            fontname="tibo",
+        )
+        p1.insert_textbox(
+            (48, 150, 290, 320),
+            "1) Room Scanning Video Ingestion: Curators capture a continu-\nous panning video using a standard smartphone camera.",
+            fontsize=9.5,
+            fontname="tiro",
+        )
+        # Draw a 4-column IEEE booktabs table inside the right column alongside left prose
+        p1.draw_line((305, 150), (547, 150), width=1)
+        p1.draw_line((305, 170), (547, 170), width=0.5)
+        p1.draw_line((305, 240), (547, 240), width=1)
+        xs = [308, 365, 435, 490]
+        for x, h in zip(xs, ["Modality", "Input", "Time", "Size"]):
+            p1.insert_text((x, 164), h, fontsize=8, fontname="tibo")
+        for r_i, row in enumerate([
+            ["Local Photo", "17 frames", "42.5 s", "0.78 MB"],
+            ["Scan Video", "20 frames", "19.0 s", "0.53 MB"],
+            ["Live Scan", "7 views", "4.3 s", "1.73 MB"],
+        ]):
+            for x, val in zip(xs, row):
+                p1.insert_text((x, 188 + r_i * 18), val, fontsize=8, fontname="tiro")
+
+        pdf_bytes = pdf.tobytes()
+        pdf.close()
+
+        docx_bytes = convert_pdf_bytes_to_docx_bytes(pdf_bytes)
+        doc = Document(io.BytesIO(docx_bytes))
+
+        all_para_text = "\n".join(p.text for p in doc.paragraphs if p.text)
+        self.assertIn("System", all_para_text)
+        self.assertNotIn("Sys-", all_para_text)
+        self.assertIn("continuous", all_para_text)
+        self.assertIn("Room Scanning Video Ingestion", all_para_text)
+
+        # Left-column prose must stay out of the 4-column Modality table
+        modality_tables = [t for t in doc.tables if any("Modality" in c.text for r in t.rows for c in r.cells)]
+        self.assertTrue(modality_tables)
+        self.assertEqual(len(modality_tables[0].columns), 4)
+        flat_cells = " ".join(c.text for r in modality_tables[0].rows for c in r.cells)
+        self.assertNotIn("Room Scanning", flat_cells)
+
+        # Section-break empty paragraphs must carry minimal line spacing instead of 15pt blanks
+        sect_paras = [p for p in doc.paragraphs if not p.text.strip() and "sectPr" in p._p.xml]
+        for sp in sect_paras:
+            self.assertIn('w:line="20"', sp._p.xml)
+
+    def test_pdf_to_word_preserves_clickable_hyperlinks_in_main_and_fallback(self):
+        pdf = fitz.open()
+        page = pdf.new_page(width=595, height=842)
+        page.insert_text((72, 100), "Open Portal", fontsize=12, color=(0, 0, 1))
+        page.insert_link({
+            "kind": fitz.LINK_URI,
+            "from": fitz.Rect(70, 86, 180, 108),
+            "uri": "https://example.com/portal",
+        })
+        pdf_bytes = pdf.tobytes()
+        pdf.close()
+
+        ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+        for converter_bytes in (
+            convert_pdf_bytes_to_docx_bytes(pdf_bytes),
+            build_docx_from_blocks(parse_pdf_to_blocks(pdf_bytes)),
+        ):
+            with zipfile.ZipFile(io.BytesIO(converter_bytes)) as zf:
+                doc_xml = zf.read("word/document.xml").decode("utf-8")
+                rels_xml = zf.read("word/_rels/document.xml.rels").decode("utf-8")
+            root = ET.fromstring(doc_xml)
+            self.assertEqual(len(root.findall(".//w:r/w:hyperlink", ns)), 0)
+            self.assertGreaterEqual(len(root.findall(".//w:p/w:hyperlink", ns)), 1)
+            self.assertIn("https://example.com/portal", rels_xml)
+
+    def test_layout_lock_canonicalizes_fonts_and_prevents_justified_tab_splits(self):
+        self.assertEqual(_canonical_word_font("ABCDEF+NimbusRomNo9L-Regu")[0], "Times New Roman")
+        self.assertEqual(_canonical_word_font("Helvetica-Bold")[0], "Arial")
+
+        pdf = fitz.open()
+        page = pdf.new_page(width=595, height=842)
+        for line_idx in range(42):
+            y = 48 + line_idx * 17
+            words = ["Layout", "locking", "keeps", "word", "gaps", "consistent."]
+            x = 48.0
+            for word in words:
+                page.insert_text((x, y), word, fontsize=10, fontname="tiro")
+                x += fitz.get_text_length(word, fontname="tiro", fontsize=10) + 6.5
+
+        layout_lock = _analyze_pdf_layout_lock(pdf)
+        self.assertGreaterEqual(layout_lock["line_separate_threshold"], 6.5)
+
+        pdf_bytes = pdf.tobytes()
+        pdf.close()
+
+        docx_bytes = convert_pdf_bytes_to_docx_bytes(pdf_bytes)
+        with zipfile.ZipFile(io.BytesIO(docx_bytes)) as zf:
+            doc_xml = zf.read("word/document.xml").decode("utf-8")
+
+        self.assertIn("Times New Roman", doc_xml)
+        self.assertEqual(doc_xml.count("<w:tbl>"), 0)
+        self.assertEqual(doc_xml.count("<w:tab"), 0)
 
 
 if __name__ == "__main__":

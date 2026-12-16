@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+import gc
 import logging
 import os
 import queue
@@ -63,15 +64,27 @@ class ConversionJob:
 class ConversionJobQueue:
     """Thread-safe FIFO job queue with asyncio-bridged SSE notifications."""
 
-    def __init__(self, max_workers: int | None = None, ttl_seconds: int = 1800, max_retained: int = 64):
+    def __init__(
+        self,
+        max_workers: int | None = None,
+        ttl_seconds: int = 1800,
+        max_retained: int | None = None,
+        max_retained_bytes: int = 48 * 1024 * 1024,
+    ):
         env_workers = os.environ.get("CONVERSION_QUEUE_WORKERS", "1")
         try:
             configured_workers = int(env_workers)
         except ValueError:
             configured_workers = 1
+        env_retained = os.environ.get("CONVERSION_QUEUE_MAX_RETAINED", "16")
+        try:
+            configured_retained = int(env_retained)
+        except ValueError:
+            configured_retained = 16
         self.max_workers = max(1, max_workers or configured_workers)
         self.ttl_seconds = max(60, ttl_seconds)
-        self.max_retained = max(8, max_retained)
+        self.max_retained = max(4, max_retained or configured_retained)
+        self.max_retained_bytes = max(8 * 1024 * 1024, max_retained_bytes)
 
         self._lock = threading.Lock()
         self._jobs: dict[str, ConversionJob] = {}
@@ -110,6 +123,20 @@ class ConversionJobQueue:
             )
             excess = len(self._jobs) - self.max_retained
             for job in finished[:excess]:
+                self._jobs.pop(job.job_id, None)
+                self._subscribers.pop(job.job_id, None)
+
+        # Guard bounded RAM on Render Free Tier (512 MB) by evicting oldest cached payloads first
+        total_bytes = sum(len(j.result_bytes) for j in self._jobs.values() if j.result_bytes is not None)
+        if total_bytes > self.max_retained_bytes:
+            finished = sorted(
+                (j for j in self._jobs.values() if j.completed_at is not None and j.result_bytes is not None),
+                key=lambda j: j.completed_at or 0.0,
+            )
+            for job in finished[:-1]:
+                if total_bytes <= self.max_retained_bytes:
+                    break
+                total_bytes -= len(job.result_bytes)
                 self._jobs.pop(job.job_id, None)
                 self._subscribers.pop(job.job_id, None)
 
@@ -273,6 +300,7 @@ class ConversionJobQueue:
                 with self._lock:
                     self._subscribers.pop(job_id, None)
                 self._queue.task_done()
+                gc.collect()
 
 
 conversion_queue = ConversionJobQueue()

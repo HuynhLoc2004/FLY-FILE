@@ -1,6 +1,6 @@
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel
 import asyncio, io, json, os, logging, traceback
@@ -615,10 +615,14 @@ async def api_download_conversion_job(job_id: str):
     if job.status != "completed" or job.result_bytes is None:
         raise HTTPException(status_code=409, detail="Tài liệu đang được chuyển đổi, vui lòng chờ hoàn tất.")
 
-    return StreamingResponse(
-        io.BytesIO(job.result_bytes),
+    return Response(
+        content=job.result_bytes,
         media_type=job.media_type,
-        headers={"Content-Disposition": make_safe_filename_header(job.output_filename)},
+        headers={
+            "Content-Disposition": make_safe_filename_header(job.output_filename),
+            "Content-Length": str(len(job.result_bytes)),
+            "Cache-Control": "no-store",
+        },
     )
 
 

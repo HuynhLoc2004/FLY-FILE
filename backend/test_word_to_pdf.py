@@ -4,6 +4,9 @@ import unittest
 import fitz
 from docx import Document
 from docx.enum.section import WD_ORIENT
+from docx.opc.constants import RELATIONSHIP_TYPE as RT
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
 from docx.shared import Inches, Pt
 
 from services.word_to_pdf import (
@@ -115,6 +118,29 @@ class WordToPdfTests(unittest.TestCase):
             self.assertNotIn("\ufffd", page_text)
         pdf.close()
         self.assertTrue(any(pct >= 90 for pct in events))
+
+    def test_html_fallback_preserves_hyperlinks_as_clickable_pdf_links(self):
+        document = Document()
+        p = document.add_paragraph()
+        r_id = p.part.relate_to("https://example.com/docs", RT.HYPERLINK, is_external=True)
+        hl = OxmlElement("w:hyperlink")
+        hl.set(qn("r:id"), r_id)
+        run = p.add_run("Click Documentation")
+        p._p.remove(run._r)
+        hl.append(run._r)
+        p._p.append(hl)
+
+        buf = io.BytesIO()
+        document.save(buf)
+
+        body_html, _meta = _docx_to_html_enhanced(buf.getvalue())
+        self.assertIn('href="https://example.com/docs"', body_html)
+
+        pdf_bytes = _convert_via_html(buf.getvalue())
+        pdf = fitz.open(stream=pdf_bytes, filetype="pdf")
+        uris = [lnk.get("uri") for lnk in pdf[0].get_links()]
+        self.assertIn("https://example.com/docs", uris)
+        pdf.close()
 
 
 if __name__ == "__main__":

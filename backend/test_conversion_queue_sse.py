@@ -86,6 +86,7 @@ class ConversionQueueSseTests(unittest.TestCase):
 
         dl_res = self.client.get(f"/api/jobs/{job_id}/download")
         self.assertEqual(dl_res.status_code, 200)
+        self.assertEqual(dl_res.headers.get("content-length"), str(len(dl_res.content)))
         doc = Document(io.BytesIO(dl_res.content))
         joined = "\n".join(p.text for p in doc.paragraphs if p.text)
         for idx in (1, 2, 3):

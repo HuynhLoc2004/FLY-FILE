@@ -9,18 +9,22 @@ PDF → Word (DOCX) Converter.
 
 from __future__ import annotations
 
+import copy
 import gc
 import io
 import logging
 import os
 import re
+import threading
 from typing import Callable
 import unicodedata
 
 import fitz  # PyMuPDF
 from docx import Document
 from docx.enum.section import WD_SECTION
+from docx.enum.table import WD_ROW_HEIGHT
 from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.opc.constants import RELATIONSHIP_TYPE as RT
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Inches, Pt, RGBColor
@@ -60,7 +64,54 @@ def _clean_text(value: object) -> str:
     return _INVALID_XML_CHARS.sub("", text)
 
 
-def _span_text_with_spacing(spans: list[dict]) -> list[dict]:
+def _extract_page_uri_links(page) -> list[tuple[fitz.Rect, str]]:
+    """Collect clickable external URI link bounding boxes from a PDF page."""
+    links: list[tuple[fitz.Rect, str]] = []
+    try:
+        raw_links = page.get_links() or []
+    except Exception:
+        return links
+    for link in raw_links:
+        if link.get("kind") != fitz.LINK_URI:
+            continue
+        uri = str(link.get("uri") or "").strip()
+        rect_raw = link.get("from")
+        if not uri or not rect_raw:
+            continue
+        try:
+            rect = fitz.Rect(rect_raw)
+            if not rect.is_empty:
+                links.append((rect, uri))
+        except Exception:
+            continue
+    return links
+
+
+def _match_span_uri(span_bbox: tuple | list | None, uri_links: list[tuple[fitz.Rect, str]]) -> str | None:
+    if not span_bbox or not uri_links:
+        return None
+    s_rect = fitz.Rect(span_bbox)
+    if s_rect.is_empty:
+        return None
+    s_area = max(s_rect.get_area(), 1.0)
+    cx = (s_rect.x0 + s_rect.x1) / 2.0
+    cy = (s_rect.y0 + s_rect.y1) / 2.0
+    best_uri = None
+    best_overlap = 0.0
+    for l_rect, uri in uri_links:
+        inter = s_rect & l_rect
+        overlap_ratio = inter.get_area() / s_area if not inter.is_empty else 0.0
+        center_inside = l_rect.x0 - 1.5 <= cx <= l_rect.x1 + 1.5 and l_rect.y0 - 1.5 <= cy <= l_rect.y1 + 1.5
+        if (overlap_ratio >= 0.35 or center_inside) and overlap_ratio >= best_overlap:
+            best_overlap = max(overlap_ratio, 0.35 if center_inside else 0.0)
+            best_uri = uri
+    return best_uri
+
+
+def _span_text_with_spacing(
+    spans: list[dict],
+    uri_links: list[tuple[fitz.Rect, str]] | None = None,
+) -> list[dict]:
     """Copy PDF spans while restoring spaces omitted at span boundaries."""
     result: list[dict] = []
     previous_span = None
@@ -91,12 +142,14 @@ def _span_text_with_spacing(spans: list[dict]) -> list[dict]:
                 result[-1]["text"] += " "
 
         raw_color = span.get("color", 0)
+        uri = _match_span_uri(span.get("bbox"), uri_links or [])
         result.append({
             "text": text,
             "bold": bool(span.get("flags", 0) & 16),
             "italic": bool(span.get("flags", 0) & 2),
             "size": round(float(span.get("size") or 11), 1),
             "color": None if raw_color == 0 else f"#{raw_color:06X}",
+            "uri": uri,
         })
         previous_span = span
 
@@ -463,6 +516,7 @@ def _parse_single_page_to_blocks(page: fitz.Page, page_index: int) -> dict:
 
     else:
         raw = page.get_text("dict", flags=fitz.TEXT_PRESERVE_WHITESPACE | fitz.TEXT_PRESERVE_IMAGES)
+        uri_links = _extract_page_uri_links(page)
 
         all_sizes = []
         for blk in raw["blocks"]:
@@ -504,7 +558,7 @@ def _parse_single_page_to_blocks(page: fitz.Page, page_index: int) -> dict:
                         max_size = sz
                     if bold:
                         blk_bold = True
-                line_runs = _span_text_with_spacing(ln["spans"])
+                line_runs = _span_text_with_spacing(ln["spans"], uri_links=uri_links)
                 if line_runs:
                     line_list.append({"runs": line_runs})
 
@@ -830,15 +884,17 @@ def _populate_paragraph_from_block(p, block: dict, current_cols: int) -> None:
                 "italic": bool(rdata.get("italic", False)),
                 "size": sz,
                 "color": rdata.get("color"),
+                "uri": rdata.get("uri"),
             })
 
-    for rdata in all_runs:
-        run = p.add_run(rdata["text"])
+    def _apply_run_style(run, rdata: dict, is_link: bool = False) -> None:
         run.font.name = "Times New Roman"
         run.font.size = Pt(rdata["size"])
         run.bold = rdata["bold"]
         run.italic = rdata["italic"]
-        color_hex = rdata.get("color")
+        if is_link:
+            run.underline = True
+        color_hex = rdata.get("color") or ("#0563C1" if is_link else None)
         if color_hex and len(color_hex) == 7 and color_hex.startswith("#"):
             try:
                 r = int(color_hex[1:3], 16)
@@ -847,6 +903,31 @@ def _populate_paragraph_from_block(p, block: dict, current_cols: int) -> None:
                 run.font.color.rgb = RGBColor(r, g, b)
             except ValueError:
                 pass
+
+    idx = 0
+    while idx < len(all_runs):
+        uri = all_runs[idx].get("uri")
+        if uri:
+            group = [all_runs[idx]]
+            j = idx + 1
+            while j < len(all_runs) and all_runs[j].get("uri") == uri:
+                group.append(all_runs[j])
+                j += 1
+            r_id = p.part.relate_to(uri, RT.HYPERLINK, is_external=True)
+            hyperlink = OxmlElement("w:hyperlink")
+            hyperlink.set(qn("r:id"), r_id)
+            hyperlink.set(qn("w:history"), "1")
+            for item in group:
+                run = p.add_run(item["text"])
+                _apply_run_style(run, item, is_link=True)
+                p._p.remove(run._r)
+                hyperlink.append(run._r)
+            p._p.append(hyperlink)
+            idx = j
+        else:
+            run = p.add_run(all_runs[idx]["text"])
+            _apply_run_style(run, all_runs[idx], is_link=False)
+            idx += 1
 
 
 def _append_page_blocks_to_doc(
@@ -1013,37 +1094,761 @@ def build_docx_from_blocks(
 
 # ── pdf2docx multi-page converter with Unicode NFC + SSE progress ────────────
 
-def _normalize_docx_bytes_unicode(docx_bytes: bytes) -> bytes:
-    """Compose combining Vietnamese marks (NFD → NFC) without changing layout XML."""
+_PDF2DOCX_TLS = threading.local()
+_PDF2DOCX_HOOK_LOCK = threading.Lock()
+_PDF2DOCX_ORIG_PARSE_SECTION = None
+_PDF2DOCX_ORIG_ADJUST_LAST_WORD = None
+_PDF2DOCX_ORIG_PARSE_LINE_BREAK = None
+
+_HYPHEN_WRAP_RE = re.compile(
+    r"([A-Za-zÀ-ỹ]{2,})-(?:\u00ad|\s)+(?!(?:and|or|to|for|of|in)\b)([a-zà-ỹ]{2,})"
+)
+
+
+def _find_dominant_two_column_gutter(rows: list, x0_bound: float, x1_bound: float, page_height: float) -> float | None:
+    """Detect a consistent 2-column vertical corridor even when one column holds a table."""
+    page_w = max(x1_bound - x0_bound, 1.0)
+    candidates: list[tuple[float, float, float]] = []
+
+    for row in rows:
+        cols = row.group_by_columns()
+        if len(cols) < 2:
+            continue
+        best_candidate = None
+        for ci in range(len(cols) - 1):
+            left_box = cols[ci].bbox
+            right_box = cols[ci + 1].bbox
+            gap_width = right_box[0] - left_box[2]
+            gap_mid = (left_box[2] + right_box[0]) / 2.0
+            if not (x0_bound + page_w * 0.36 <= gap_mid <= x0_bound + page_w * 0.64):
+                continue
+            left_els = [el for el in row if (el.bbox[0] + el.bbox[2]) / 2.0 < gap_mid]
+            right_els = [el for el in row if (el.bbox[0] + el.bbox[2]) / 2.0 >= gap_mid]
+            if not left_els or not right_els:
+                continue
+            if any(el.bbox[2] > gap_mid + 3.0 for el in left_els):
+                continue
+            if any(el.bbox[0] < gap_mid - 3.0 for el in right_els):
+                continue
+            left_span = max(el.bbox[2] for el in left_els) - min(el.bbox[0] for el in left_els)
+            right_span = max(el.bbox[2] for el in right_els) - min(el.bbox[0] for el in right_els)
+            if left_span >= page_w * 0.14 and right_span >= page_w * 0.14:
+                # Score by horizontal gap width minus small distance penalty from page center
+                center_dist = abs(gap_mid - (x0_bound + page_w * 0.5))
+                score = gap_width - 0.15 * center_dist
+                if best_candidate is None or score > best_candidate[0]:
+                    best_candidate = (score, round(gap_mid, 1), row.bbox[1], row.bbox[3])
+        if best_candidate is not None:
+            candidates.append(best_candidate[1:])
+
+    if len(candidates) < 2:
+        return None
+
+    mids = sorted(item[0] for item in candidates)
+    median_x = mids[len(mids) // 2]
+    aligned = [item for item in candidates if abs(item[0] - median_x) <= 24.0]
+    if len(aligned) < 2:
+        return None
+
+    aligned_mids = sorted(item[0] for item in aligned)
+    split_x = aligned_mids[len(aligned_mids) // 2]
+
+    # Measure total vertical span and widths across all non-crossing rows in the 2-column region
+    non_crossing_y0 = None
+    non_crossing_y1 = None
+    left_widths = []
+    right_widths = []
+    for row in rows:
+        crosses = any(
+            el.bbox[0] < split_x - 6.0
+            and el.bbox[2] > split_x + 6.0
+            and (el.bbox[2] - el.bbox[0]) > page_w * 0.25
+            for el in row
+        )
+        if crosses:
+            continue
+        row_left = [el for el in row if (el.bbox[0] + el.bbox[2]) / 2.0 < split_x]
+        row_right = [el for el in row if (el.bbox[0] + el.bbox[2]) / 2.0 >= split_x]
+        if row_left:
+            left_widths.append(max(el.bbox[2] for el in row_left) - min(el.bbox[0] for el in row_left))
+        if row_right:
+            right_widths.append(max(el.bbox[2] for el in row_right) - min(el.bbox[0] for el in row_right))
+        if non_crossing_y0 is None or row.bbox[1] < non_crossing_y0:
+            non_crossing_y0 = row.bbox[1]
+        if non_crossing_y1 is None or row.bbox[3] > non_crossing_y1:
+            non_crossing_y1 = row.bbox[3]
+
+    if non_crossing_y0 is None or non_crossing_y1 is None or not left_widths or not right_widths:
+        return None
+
+    span_y = non_crossing_y1 - non_crossing_y0
+    if span_y < max(50.0, page_height * 0.08):
+        return None
+    if max(left_widths) < page_w * 0.20 or max(right_widths) < page_w * 0.20:
+        return None
+
+    return split_x
+
+
+def _parse_section_preserving_columns(raw_page, **settings):
+    """Keep 2-column prose & right/left-column tables separated instead of merging into 1-col stream tables."""
+    from pdf2docx.common.Collection import Collection
+    from pdf2docx.layout.Column import Column
+    from pdf2docx.layout.Section import Section
+
+    x0_bound, y0_bound, x1_bound, _ = raw_page.working_bbox
+    elements = Collection()
+    elements.extend(raw_page.blocks)
+    elements.extend(raw_page.shapes)
+    if not elements:
+        return []
+
+    rows = list(elements.group_by_rows())
+    page_w = max(x1_bound - x0_bound, 1.0)
+    page_h = max(float(getattr(raw_page, "height", 0.0) or 0.0), 1.0)
+    split_x = _find_dominant_two_column_gutter(rows, x0_bound, x1_bound, page_h)
+    if split_x is None:
+        return _PDF2DOCX_ORIG_PARSE_SECTION(raw_page, **settings)
+
+    lines = Collection()
+    sections = []
+
+    def close_section(num_col: int, sec_elements: Collection, y_ref: float) -> None:
+        if not sec_elements:
+            return
+        if sections and sections[-1].num_cols == num_col == 1:
+            column = sections[-1][0]
+            column.union_bbox(sec_elements)
+            column.add_elements(sec_elements)
+            return
+
+        if num_col == 2:
+            left_els = Collection([el for el in sec_elements if (el.bbox[0] + el.bbox[2]) / 2.0 < split_x])
+            right_els = Collection([el for el in sec_elements if (el.bbox[0] + el.bbox[2]) / 2.0 >= split_x])
+            if left_els and right_els:
+                v0 = min(left_els.bbox[1], right_els.bbox[1])
+                c1 = Column().update_bbox((x0_bound, left_els.bbox[1], split_x, left_els.bbox[3]))
+                c1.add_elements(left_els)
+                c2 = Column().update_bbox((split_x, right_els.bbox[1], x1_bound, right_els.bbox[3]))
+                c2.add_elements(right_els)
+                sec = Section(space=0, columns=[c1, c2])
+                sec.before_space = round(max(v0 - y_ref, 0.0), 1)
+                sections.append(sec)
+                return
+
+        sec = raw_page._create_section(1, sec_elements, (x0_bound, x1_bound), y_ref)
+        if sec:
+            sections.append(sec)
+
+    pre_num_col = 1
+    y_ref = y0_bound
+    min_sec_h = float(settings.get("min_section_height", 20.0))
+
+    for row in rows:
+        crosses_gutter = any(
+            el.bbox[0] < split_x - 6.0
+            and el.bbox[2] > split_x + 6.0
+            and (el.bbox[2] - el.bbox[0]) > page_w * 0.25
+            for el in row
+        )
+        current_num_col = 1 if crosses_gutter else 2
+
+        if current_num_col != pre_num_col:
+            if pre_num_col == 2 and lines:
+                _, ly0, _, ly1 = lines.bbox
+                left_only = all((el.bbox[0] + el.bbox[2]) / 2.0 < split_x for el in lines)
+                right_only = all((el.bbox[0] + el.bbox[2]) / 2.0 >= split_x for el in lines)
+                if (left_only or right_only) and (ly1 - ly0) < min_sec_h:
+                    pre_num_col = 1
+            close_section(pre_num_col, lines, y_ref)
+            if sections:
+                y_ref = sections[-1][-1].bbox[3]
+            lines = Collection(row)
+            pre_num_col = current_num_col
+        else:
+            lines.extend(row)
+
+    close_section(pre_num_col, lines, y_ref)
+    return sections
+
+
+def _install_pdf2docx_section_hook() -> None:
+    global _PDF2DOCX_ORIG_PARSE_SECTION, _PDF2DOCX_ORIG_ADJUST_LAST_WORD, _PDF2DOCX_ORIG_PARSE_LINE_BREAK
+    with _PDF2DOCX_HOOK_LOCK:
+        if _PDF2DOCX_ORIG_PARSE_SECTION is None:
+            from pdf2docx.page.RawPage import RawPage
+
+            _PDF2DOCX_ORIG_PARSE_SECTION = RawPage.parse_section
+
+            def _dispatch_parse_section(self, **settings):
+                if getattr(_PDF2DOCX_TLS, "preserve_two_columns", False):
+                    return _parse_section_preserving_columns(self, **settings)
+                return _PDF2DOCX_ORIG_PARSE_SECTION(self, **settings)
+
+            RawPage.parse_section = _dispatch_parse_section
+
+        if _PDF2DOCX_ORIG_ADJUST_LAST_WORD is None:
+            from pdf2docx.text.Lines import Lines
+            from pdf2docx.text.TextSpan import TextSpan
+
+            _PDF2DOCX_ORIG_ADJUST_LAST_WORD = Lines.adjust_last_word
+            _PDF2DOCX_ORIG_PARSE_LINE_BREAK = Lines.parse_line_break
+
+            def _dispatch_adjust_last_word(self, delete_end_line_hyphen: bool):
+                if getattr(_PDF2DOCX_TLS, "preserve_two_columns", False) and delete_end_line_hyphen:
+                    for i, line in enumerate(self._instances[:-1]):
+                        if not getattr(line, "spans", None) or not getattr(self._instances[i + 1], "spans", None):
+                            continue
+                        end_span = line.spans[-1]
+                        start_span = self._instances[i + 1].spans[0]
+                        if not isinstance(end_span, TextSpan) or not isinstance(start_span, TextSpan):
+                            continue
+                        end_chars = end_span.chars
+                        start_chars = start_span.chars
+                        if not end_chars or not start_chars:
+                            continue
+                        # Strip trailing spaces right after hyphen before lowercase continuation
+                        while len(end_chars) >= 2 and end_chars[-1].c == " " and end_chars[-2].c == "-":
+                            end_chars[-1].c = ""
+                            end_chars.pop()
+                        end_c = end_chars[-1].c if end_chars else ""
+                        nxt_c = next((ch.c for ch in start_chars if ch.c != " "), "")
+                        if end_c.endswith("-") and nxt_c and nxt_c[0].islower():
+                            setattr(line, "_fly_hyphen_joined", True)
+                return _PDF2DOCX_ORIG_ADJUST_LAST_WORD(self, delete_end_line_hyphen)
+
+            def _dispatch_parse_line_break(self, bbox, line_break_width_ratio: float, line_break_free_space_ratio: float):
+                res = _PDF2DOCX_ORIG_PARSE_LINE_BREAK(
+                    self, bbox, line_break_width_ratio, line_break_free_space_ratio
+                )
+                if getattr(_PDF2DOCX_TLS, "preserve_two_columns", False):
+                    for line in self._instances:
+                        if getattr(line, "_fly_hyphen_joined", False):
+                            line.line_break = 0
+                return res
+
+            Lines.adjust_last_word = _dispatch_adjust_last_word
+            Lines.parse_line_break = _dispatch_parse_line_break
+
+
+def _set_paragraph_tiny_mark_height(paragraph) -> None:
+    p_pr = paragraph._p.get_or_add_pPr()
+    r_pr = p_pr.find(qn("w:rPr"))
+    if r_pr is None:
+        r_pr = OxmlElement("w:rPr")
+        sect_pr = p_pr.find(qn("w:sectPr"))
+        if sect_pr is not None:
+            sect_pr.addprevious(r_pr)
+        else:
+            p_pr.append(r_pr)
+    for tag in ("w:sz", "w:szCs"):
+        el = r_pr.find(qn(tag))
+        if el is None:
+            el = OxmlElement(tag)
+            r_pr.append(el)
+        el.set(qn("w:val"), "2")
+
+
+def _clean_text_and_hyphens(value: str) -> str:
+    cleaned = _clean_text(value).replace("\u00ad", "")
+    return _HYPHEN_WRAP_RE.sub(r"\1\2", cleaned)
+
+
+def _merge_cross_run_hyphens(runs: list) -> bool:
+    changed = False
+    for idx in range(len(runs) - 1):
+        cur_txt = runs[idx].text or ""
+        nxt_txt = runs[idx + 1].text or ""
+        if not cur_txt or not nxt_txt:
+            continue
+        m_left = re.search(r"([A-Za-zÀ-ỹ]{2,})-(?:\u00ad|\s)*$", cur_txt)
+        m_right = re.match(r"^\s+([a-zà-ỹ]{2,})", nxt_txt)
+        if m_left and m_right and m_right.group(1) not in {"and", "or", "to", "for", "of", "in"}:
+            # Avoid corrupting dash phrases like "word - next"
+            prefix_before_hyphen = cur_txt[: m_left.end(1)]
+            runs[idx].text = cur_txt[: m_left.start(1)] + prefix_before_hyphen
+            runs[idx + 1].text = nxt_txt[m_right.start(1) :]
+            changed = True
+    return changed
+
+
+def _is_empty_ghost_table(tbl) -> bool:
+    if len(tbl.rows) != 1 or len(tbl.columns) != 1:
+        return False
+    cell = tbl.rows[0].cells[0]
+    if any(p.text.strip() for p in cell.paragraphs):
+        return False
+    xml_str = tbl._tbl.xml
+    if "graphicData" in xml_str or "pict" in xml_str or "w:shd" in xml_str:
+        return False
+    # Keep empty boxes if they draw explicit visible cell/table borders
+    if re.search(r'w:val="(?!none"|nil")[^"]+"', xml_str):
+        return False
+    return True
+
+
+def _merge_rpr_defaults(inner_r, outer_r_pr) -> None:
+    """Copy missing outer run formatting into inner hyperlink <w:r> and ensure underline style."""
+    r_pr = inner_r.find(qn("w:rPr"))
+    if r_pr is None:
+        r_pr = OxmlElement("w:rPr")
+        inner_r.insert(0, r_pr)
+
+    if outer_r_pr is not None:
+        for child in outer_r_pr:
+            if child.tag in (qn("w:rStyle"),):
+                continue
+            if r_pr.find(child.tag) is None:
+                r_pr.append(copy.deepcopy(child))
+
+    if r_pr.find(qn("w:u")) is None:
+        u_el = OxmlElement("w:u")
+        u_el.set(qn("w:val"), "single")
+        r_pr.append(u_el)
+
+    color_el = r_pr.find(qn("w:color"))
+    if color_el is None:
+        color_el = OxmlElement("w:color")
+        color_el.set(qn("w:val"), "0563C1")
+        r_pr.append(color_el)
+
+
+def _unwrap_nested_hyperlinks(paragraph) -> bool:
+    """Promote invalid <w:r><w:hyperlink>...</w:hyperlink></w:r> emitted by pdf2docx to <w:p>."""
+    p_el = paragraph._p
+    changed = False
+    for child in list(p_el):
+        if child.tag != qn("w:r") or child.find(qn("w:hyperlink")) is None:
+            continue
+
+        outer_r_pr = child.find(qn("w:rPr"))
+        replacement_nodes = []
+        buffered_r = None
+
+        def _flush_buffer() -> None:
+            nonlocal buffered_r
+            if buffered_r is not None:
+                replacement_nodes.append(buffered_r)
+                buffered_r = None
+
+        for sub in list(child):
+            if sub.tag == qn("w:rPr"):
+                continue
+            if sub.tag == qn("w:hyperlink"):
+                _flush_buffer()
+                child.remove(sub)
+                for inner_r in sub.findall(qn("w:r")):
+                    _merge_rpr_defaults(inner_r, outer_r_pr)
+                replacement_nodes.append(sub)
+            else:
+                if buffered_r is None:
+                    buffered_r = OxmlElement("w:r")
+                    if outer_r_pr is not None:
+                        buffered_r.append(copy.deepcopy(outer_r_pr))
+                child.remove(sub)
+                buffered_r.append(sub)
+
+        _flush_buffer()
+        insert_pos = list(p_el).index(child)
+        p_el.remove(child)
+        for offset, node in enumerate(replacement_nodes):
+            p_el.insert(insert_pos + offset, node)
+        changed = True
+    return changed
+
+
+_FONT_PREFIX_RE = re.compile(r"^[A-Z]{6}\+")
+
+
+def _canonical_word_font(font_name: str | None) -> tuple[str | None, str]:
+    """Map embedded PDF font names to cross-platform Word/LibreOffice/Web fonts + base-14 metric family."""
+    if not font_name:
+        return None, "tiro"
+    cleaned = _FONT_PREFIX_RE.sub("", str(font_name)).strip().strip('"').strip("'")
+    if not cleaned:
+        return None, "tiro"
+    low = re.sub(r"[\s_\-]+", "", cleaned.lower())
+
+    if any(tok in low for tok in ("courier", "nimbusmono", "consolas", "dejavusansmono", "liberationmono")):
+        if "consolas" in low:
+            return "Consolas", "cour"
+        return "Courier New", "cour"
+    if any(tok in low for tok in ("calibri", "carlito")):
+        return "Calibri", "helv"
+    if any(tok in low for tok in ("cambria", "caladea")):
+        return "Cambria", "tiro"
+    if "georgia" in low:
+        return "Georgia", "tiro"
+    if "verdana" in low:
+        return "Verdana", "helv"
+    if "tahoma" in low:
+        return "Tahoma", "helv"
+    if "segoe" in low:
+        return "Segoe UI", "helv"
+    if any(tok in low for tok in (
+        "times", "nimbusrom", "liberationserif", "cmr", "cmbx", "cmti", "cmsl", "texgyreterm", "stix",
+    )):
+        return "Times New Roman", "tiro"
+    if any(tok in low for tok in (
+        "arial", "helvetica", "nimbussan", "liberationsans", "roboto", "noto", "dejavusans", "opensans",
+    )):
+        return "Arial", "helv"
+    return cleaned, "tiro"
+
+
+def _analyze_pdf_layout_lock(fitz_doc, max_sample_pages: int = 8) -> dict:
+    """Measure word gaps, body font size, and glyph width ratios before building DOCX."""
+    total = len(fitz_doc)
+    if total <= 0:
+        return {"median_font_size": 11.0, "line_separate_threshold": 6.5, "font_scale_pct": 100}
+
+    step = max(1, total // max(1, max_sample_pages))
+    sample_indices = list(range(0, total, step))[:max_sample_pages]
+
+    font_sizes: list[float] = []
+    word_gaps: list[float] = []
+    width_ratios: list[float] = []
+
+    for idx in sample_indices:
+        try:
+            page = fitz_doc[idx]
+            raw = page.get_text("dict", flags=fitz.TEXT_PRESERVE_WHITESPACE)
+        except Exception:
+            continue
+        for blk in raw.get("blocks", []):
+            if blk.get("type") != 0:
+                continue
+            for ln in blk.get("lines", []):
+                spans = [sp for sp in ln.get("spans", []) if (sp.get("text") or "").strip()]
+                if not spans:
+                    continue
+                for sp in spans:
+                    sz = float(sp.get("size") or 0.0)
+                    if 6.0 <= sz <= 28.0:
+                        font_sizes.append(sz)
+                # Measure inline gaps inside justified/multi-span text lines
+                for i in range(len(spans) - 1):
+                    g = float(spans[i + 1]["bbox"][0]) - float(spans[i]["bbox"][2])
+                    sz_ref = min(float(spans[i].get("size") or 11.0), float(spans[i + 1].get("size") or 11.0))
+                    if 0.5 <= g <= max(14.0, sz_ref * 1.4):
+                        word_gaps.append(g)
+                # Measure empirical horizontal width density against base-14 equivalent
+                if len(spans) == 1:
+                    sp = spans[0]
+                    txt = " ".join((sp.get("text") or "").split())
+                    sz = float(sp.get("size") or 0.0)
+                    pdf_w = float(sp["bbox"][2]) - float(sp["bbox"][0])
+                    if len(txt) >= 18 and txt.count(" ") >= 3 and 7.0 <= sz <= 18.0 and pdf_w > 40.0:
+                        _canon, base14 = _canonical_word_font(sp.get("font"))
+                        try:
+                            target_w = fitz.get_text_length(txt, fontname=base14, fontsize=sz)
+                            if target_w > 1.0:
+                                ratio = pdf_w / target_w
+                                if 0.80 <= ratio <= 1.20:
+                                    width_ratios.append(ratio)
+                        except Exception:
+                            pass
+
+    font_sizes.sort()
+    median_sz = font_sizes[len(font_sizes) // 2] if font_sizes else 11.0
+    median_sz = max(8.0, min(14.0, median_sz))
+
+    word_gaps.sort()
+    p90_gap = word_gaps[min(len(word_gaps) - 1, int(len(word_gaps) * 0.9))] if word_gaps else 0.0
+    locked_sep = max(6.5, min(14.0, max(median_sz * 0.85, p90_gap + 1.2)))
+
+    font_scale_pct = 100
+    if len(width_ratios) >= 5:
+        width_ratios.sort()
+        med_ratio = width_ratios[len(width_ratios) // 2]
+        if 0.86 <= med_ratio < 0.985:
+            font_scale_pct = max(93, min(98, int(round(med_ratio * 100))))
+
+    return {
+        "median_font_size": round(median_sz, 2),
+        "line_separate_threshold": round(locked_sep, 2),
+        "font_scale_pct": font_scale_pct,
+    }
+
+
+def _estimate_block_height_pt(block) -> float:
+    before = max(0.0, float(getattr(block, "before_space", 0.0) or 0.0))
+    after = max(0.0, float(getattr(block, "after_space", 0.0) or 0.0))
+    if getattr(block, "is_table_block", False):
+        tbl_h = sum(max(0.0, float(getattr(r, "height", 0.0) or 0.0)) for r in block)
+        return before + after + tbl_h
+
+    lines = getattr(block, "lines", None)
+    rows = max(1, int(getattr(block, "row_count", 1) or 1))
+    ls_type = getattr(block, "line_space_type", 1)
+    ls = float(getattr(block, "line_space", 1.12) or 1.12)
+    bbox_h = max(0.0, float(block.bbox[3]) - float(block.bbox[1])) if getattr(block, "bbox", None) else 0.0
+    if ls_type == 0:
+        content_h = max(bbox_h, ls * rows)
+    else:
+        max_sz = 11.0
+        if lines:
+            sizes = [
+                float(getattr(sp, "size", 11.0) or 11.0)
+                for ln in lines
+                for sp in getattr(ln, "spans", [])
+                if getattr(sp, "size", None)
+            ]
+            if sizes:
+                max_sz = max(sizes)
+        content_h = max(bbox_h, rows * max_sz * max(1.0, ls) * 1.15)
+    return before + after + content_h
+
+
+def _lock_parsed_page_vertical_budget(page) -> None:
+    """Keep parsed blocks inside a single PDF page's vertical budget so trailing lines don't spill."""
+    if not getattr(page, "finalized", False) or not getattr(page, "sections", None):
+        return
     try:
+        margin = getattr(page, "margin", (36.0, 36.0, 36.0, 36.0)) or (36.0, 36.0, 36.0, 36.0)
+        top_m = min(float(margin[2]), 46.0) if len(margin) >= 3 else 40.0
+        bottom_m = min(float(margin[3]), 42.0) if len(margin) >= 4 else 40.0
+        usable_h = max(float(getattr(page, "height", 842.0) or 842.0) - top_m - bottom_m, 120.0)
+
+        def _estimate_total() -> tuple[float, float]:
+            total = 0.0
+            gap_budget = 0.0
+            for sec in page.sections:
+                sb = max(0.0, float(getattr(sec, "before_space", 0.0) or 0.0))
+                total += sb
+                if sb > 4.0:
+                    gap_budget += sb - 4.0
+                col_heights = []
+                for col in sec:
+                    ch = 0.0
+                    for blk in col.blocks:
+                        ch += _estimate_block_height_pt(blk)
+                        b_sp = max(0.0, float(getattr(blk, "before_space", 0.0) or 0.0))
+                        a_sp = max(0.0, float(getattr(blk, "after_space", 0.0) or 0.0))
+                        if b_sp > 4.0:
+                            gap_budget += (b_sp - 4.0) / max(len(sec), 1)
+                        if a_sp > 4.0:
+                            gap_budget += (a_sp - 4.0) / max(len(sec), 1)
+                    col_heights.append(ch)
+                total += max(col_heights, default=0.0)
+            return total, gap_budget
+
+        est_h, gap_h = _estimate_total()
+        target_h = usable_h * 0.96
+        if est_h <= target_h:
+            return
+
+        overflow = est_h - target_h
+        if gap_h > 1.0:
+            shrink = max(0.35, 1.0 - min(0.65, overflow / gap_h))
+            for sec in page.sections:
+                if getattr(sec, "before_space", 0.0) > 4.0:
+                    sec.before_space = round(4.0 + (sec.before_space - 4.0) * shrink, 1)
+                for col in sec:
+                    for blk in col.blocks:
+                        if getattr(blk, "before_space", 0.0) > 4.0:
+                            blk.before_space = round(4.0 + (blk.before_space - 4.0) * shrink, 1)
+                        if getattr(blk, "after_space", 0.0) > 4.0:
+                            blk.after_space = round(4.0 + (blk.after_space - 4.0) * shrink, 1)
+
+        est_after_gaps, _ = _estimate_total()
+        if est_after_gaps > usable_h * 0.97:
+            for sec in page.sections:
+                for col in sec:
+                    for blk in col.blocks:
+                        if not getattr(blk, "is_text_block", False):
+                            continue
+                        if int(getattr(blk, "row_count", 1) or 1) < 2:
+                            continue
+                        if getattr(blk, "line_space_type", 1) == 0:
+                            cur_ls = float(getattr(blk, "line_space", 0.0) or 0.0)
+                            if cur_ls > 8.0:
+                                blk.line_space = round(max(cur_ls * 0.95, 8.0), 1)
+                        else:
+                            cur_ls = float(getattr(blk, "line_space", 1.1) or 1.1)
+                            if cur_ls > 1.04:
+                                blk.line_space = round(max(cur_ls * 0.95, 1.03), 2)
+    except Exception:
+        logger.debug("Skipping per-page vertical budget lock", exc_info=True)
+
+
+def _canonicalize_rfonts_el(r_pr) -> bool:
+    if r_pr is None:
+        return False
+    r_fonts = r_pr.find(qn("w:rFonts"))
+    if r_fonts is None:
+        return False
+    changed = False
+    for attr in ("w:ascii", "w:hAnsi", "w:cs", "w:eastAsia"):
+        raw = r_fonts.get(qn(attr))
+        if raw:
+            canon, _ = _canonical_word_font(raw)
+            if canon and canon != raw:
+                r_fonts.set(qn(attr), canon)
+                changed = True
+    return changed
+
+
+def _apply_horizontal_scale_to_rpr(r_pr, scale_pct: int) -> bool:
+    if scale_pct >= 100 or r_pr is None:
+        return False
+    w_el = r_pr.find(qn("w:w"))
+    target_val = str(scale_pct)
+    if w_el is not None:
+        if w_el.get(qn("w:val")) == target_val:
+            return False
+        w_el.set(qn("w:val"), target_val)
+        return True
+    w_el = OxmlElement("w:w")
+    w_el.set(qn("w:val"), target_val)
+    sz_el = r_pr.find(qn("w:sz"))
+    if sz_el is not None:
+        sz_el.addprevious(w_el)
+    else:
+        r_pr.append(w_el)
+    return True
+
+
+def _postprocess_pdf2docx_bytes(docx_bytes: bytes, font_scale_pct: int = 100) -> bytes:
+    """Normalize fonts, Vietnamese NFC text, OOXML hyperlinks, word scale, and spacer bloat."""
+    try:
+        from docx.text.run import Run
+
         doc = Document(io.BytesIO(docx_bytes))
         changed = False
 
-        def _norm_paragraphs(paragraphs) -> None:
+        # Canonicalize font names on styles as well as runs so Word/LibreOffice/Browser agree on metrics
+        for st in doc.styles:
+            st_rpr = st.element.find(qn("w:rPr"))
+            if _canonicalize_rfonts_el(st_rpr):
+                changed = True
+
+        # Ensure default Normal style doesn't inject 8-10pt spacer gaps on empty section paragraphs
+        if "Normal" in doc.styles:
+            normal_pf = doc.styles["Normal"].paragraph_format
+            if normal_pf.space_before != Pt(0):
+                normal_pf.space_before = Pt(0)
+                changed = True
+            if normal_pf.space_after != Pt(0):
+                normal_pf.space_after = Pt(0)
+                changed = True
+
+        # Keep margins tight enough that font-metric differences don't wrap edge words or overflow pages
+        for sec in doc.sections:
+            if sec.top_margin and sec.top_margin > Pt(48):
+                sec.top_margin = Pt(46)
+                changed = True
+            if sec.bottom_margin and sec.bottom_margin > Pt(46):
+                sec.bottom_margin = Pt(42)
+                changed = True
+            if sec.right_margin and sec.right_margin > Pt(24):
+                sec.right_margin = sec.right_margin - Pt(4)
+                changed = True
+
+        def _compact_spacing(pf, cap_pt: float) -> None:
+            nonlocal changed
+            for attr in ("space_before", "space_after"):
+                val = getattr(pf, attr, None)
+                if val is not None and val.pt > cap_pt:
+                    compressed = min(cap_pt, 14.0 + (val.pt - 14.0) * 0.35)
+                    setattr(pf, attr, Pt(round(compressed, 1)))
+                    changed = True
+
+        def _all_paragraph_runs(p) -> list[Run]:
+            return [Run(r_el, p) for r_el in p._p.xpath(".//w:r")]
+
+        def _process_paragraphs(paragraphs, compress_large_gaps: bool) -> None:
             nonlocal changed
             for p in paragraphs:
-                for run in p.runs:
+                if _unwrap_nested_hyperlinks(p):
+                    changed = True
+
+                runs = _all_paragraph_runs(p)
+                para_text_len = sum(len((r.text or "").strip()) for r in runs)
+                apply_scale = font_scale_pct < 100 and para_text_len >= 16
+                for run in runs:
+                    r_pr = run._r.find(qn("w:rPr"))
+                    if _canonicalize_rfonts_el(r_pr):
+                        changed = True
+                    if apply_scale and (run.text or "").strip():
+                        r_pr_for_scale = run._r.get_or_add_rPr()
+                        if _apply_horizontal_scale_to_rpr(r_pr_for_scale, font_scale_pct):
+                            changed = True
                     if run.text:
-                        cleaned = _clean_text(run.text)
+                        cleaned = _clean_text_and_hyphens(run.text)
                         if cleaned != run.text:
                             run.text = cleaned
                             changed = True
+                if len(runs) > 1 and _merge_cross_run_hyphens(runs):
+                    changed = True
 
-        def _norm_tables(tables) -> None:
-            for tbl in tables:
+                p_xml = p._p.xml
+                has_media = ("graphicData" in p_xml) or ("pict" in p_xml)
+                has_text = bool("".join(p._p.itertext()).strip())
+                if not has_text and not has_media:
+                    pf = p.paragraph_format
+                    has_sect = "sectPr" in p_xml
+                    if pf.space_before != Pt(0):
+                        pf.space_before = Pt(0)
+                        changed = True
+                    if has_sect:
+                        cur_after = pf.space_after.pt if pf.space_after is not None else None
+                        if cur_after is None:
+                            pf.space_after = Pt(0)
+                            changed = True
+                        elif cur_after > 14.0:
+                            pf.space_after = Pt(12.0)
+                            changed = True
+                        pf.line_spacing = Pt(1.0)
+                        _set_paragraph_tiny_mark_height(p)
+                        changed = True
+                    else:
+                        if pf.space_after is None or pf.space_after.pt > 12.0:
+                            pf.space_after = Pt(6.0 if pf.space_after and pf.space_after.pt > 12.0 else 0.0)
+                            changed = True
+                        if pf.line_spacing is None or (hasattr(pf.line_spacing, "pt") and pf.line_spacing.pt > 8.0):
+                            pf.line_spacing = Pt(2.0)
+                            changed = True
+                        _set_paragraph_tiny_mark_height(p)
+                elif compress_large_gaps:
+                    _compact_spacing(p.paragraph_format, 24.0)
+                    ri = p.paragraph_format.right_indent
+                    if ri is not None and Pt(0) < ri <= Pt(8):
+                        p.paragraph_format.right_indent = Pt(0)
+                        changed = True
+
+        def _process_tables(tables) -> None:
+            nonlocal changed
+            for tbl in list(tables):
+                if _is_empty_ghost_table(tbl):
+                    parent = tbl._tbl.getparent()
+                    if parent is not None:
+                        parent.remove(tbl._tbl)
+                        changed = True
+                    continue
                 for row in tbl.rows:
+                    if row.height_rule == WD_ROW_HEIGHT.EXACTLY:
+                        row.height_rule = WD_ROW_HEIGHT.AT_LEAST
+                        changed = True
+                    tr_xml = row._tr.xml
+                    row_has_media = ("graphicData" in tr_xml) or ("pict" in tr_xml) or ("w:tbl" in row._tr.xpath("./w:tc//w:tbl") and True)
+                    row_text_len = sum(len("".join(p._p.itertext()).strip()) for c in row.cells for p in c.paragraphs)
+                    if not row_has_media and row_text_len <= 80 and row.height and row.height > Pt(34):
+                        row.height = Pt(22)
+                        changed = True
                     for cell in row.cells:
-                        _norm_paragraphs(cell.paragraphs)
+                        _process_paragraphs(cell.paragraphs, compress_large_gaps=False)
                         if cell.tables:
-                            _norm_tables(cell.tables)
+                            _process_tables(cell.tables)
 
-        _norm_paragraphs(doc.paragraphs)
-        _norm_tables(doc.tables)
+        compress_gaps = len(doc.paragraphs) >= 6
+        _process_paragraphs(doc.paragraphs, compress_large_gaps=compress_gaps)
+        _process_tables(doc.tables)
         for sec in doc.sections:
             for hf in (sec.header, sec.footer, sec.first_page_header, sec.first_page_footer):
                 if hf is not None:
-                    _norm_paragraphs(hf.paragraphs)
-                    _norm_tables(hf.tables)
+                    _process_paragraphs(hf.paragraphs, compress_large_gaps=False)
+                    _process_tables(hf.tables)
 
         if not changed:
             return docx_bytes
@@ -1051,8 +1856,13 @@ def _normalize_docx_bytes_unicode(docx_bytes: bytes) -> bytes:
         doc.save(buf)
         return buf.getvalue()
     except Exception:
-        logger.debug("Skipping DOCX Unicode normalization pass", exc_info=True)
+        logger.debug("Skipping DOCX post-processing pass", exc_info=True)
         return docx_bytes
+
+
+def _normalize_docx_bytes_unicode(docx_bytes: bytes, font_scale_pct: int = 100) -> bytes:
+    """Compose combining Vietnamese marks (NFD → NFC) and clean layout spacing."""
+    return _postprocess_pdf2docx_bytes(docx_bytes, font_scale_pct=font_scale_pct)
 
 
 def _convert_with_pdf2docx(
@@ -1060,25 +1870,40 @@ def _convert_with_pdf2docx(
     total_pages: int,
     progress_callback: ProgressCallback | None = None,
 ) -> bytes | None:
-    """Convert multi-page native PDF via pdf2docx with per-page progress updates."""
+    """Convert multi-page native PDF via pdf2docx with pre-conversion layout lock & SSE progress."""
     from pdf2docx import Converter
+
+    _install_pdf2docx_section_hook()
 
     _emit_progress(
         progress_callback,
         12,
-        f"Đang phân tích cấu trúc tài liệu ({total_pages} trang)...",
+        f"Đang phân tích và khóa bố cục tài liệu ({total_pages} trang)...",
         None,
         total_pages,
     )
 
     cv = Converter(stream=pdf_bytes)
     try:
+        cv.load_pages()
+        layout_lock = _analyze_pdf_layout_lock(cv._fitz_doc)
+
         settings = dict(cv.default_settings)
         settings["multi_processing"] = False
         settings["ignore_page_error"] = True
+        settings["delete_end_line_hyphen"] = True
+        settings["page_margin_factor_top"] = 1.0
+        settings["page_margin_factor_bottom"] = 1.0
+        settings["line_break_width_ratio"] = 0.25
+        settings["line_break_free_space_ratio"] = 0.45
+        settings["line_separate_threshold"] = layout_lock["line_separate_threshold"]
+        settings["min_section_height"] = 40.0
 
-        cv.load_pages()
-        cv.parse_document(**settings)
+        _PDF2DOCX_TLS.preserve_two_columns = True
+        try:
+            cv.parse_document(**settings)
+        finally:
+            _PDF2DOCX_TLS.preserve_two_columns = False
 
         pages = [pg for pg in cv._pages if not pg.skip_parsing]
         num_pages = len(pages)
@@ -1095,7 +1920,12 @@ def _convert_with_pdf2docx(
                 total_pages,
             )
             try:
-                page.parse(**settings)
+                _PDF2DOCX_TLS.preserve_two_columns = True
+                try:
+                    page.parse(**settings)
+                finally:
+                    _PDF2DOCX_TLS.preserve_two_columns = False
+                _lock_parsed_page_vertical_budget(page)
             except Exception as exc:
                 logger.warning("pdf2docx failed on page %s: %s", page.id + 1, exc)
 
@@ -1152,7 +1982,7 @@ def _convert_with_pdf2docx(
             return None
 
         _emit_progress(progress_callback, 96, "Đang chuẩn hóa font và ký tự tiếng Việt...", total_pages, total_pages)
-        return _normalize_docx_bytes_unicode(data)
+        return _normalize_docx_bytes_unicode(data, font_scale_pct=layout_lock["font_scale_pct"])
     finally:
         try:
             cv.close()

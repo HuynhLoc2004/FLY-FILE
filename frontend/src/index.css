@@ -2872,6 +2872,30 @@ a {
 .docx-preview-wrapper article {
   margin-bottom: 0 !important;
 }
+.docx-preview-wrapper section.docx > article {
+  margin-bottom: 0 !important;
+}
+.docx-preview-wrapper .docx p:empty {
+  min-height: 0;
+}
+.docx-two-col-pair {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  column-gap: 0pt;
+  align-items: start;
+  width: 100%;
+}
+.docx-two-col-pair > article {
+  column-count: unset !important;
+  width: 100%;
+  min-width: 0;
+  margin-bottom: 0 !important;
+}
+.docx-preview-wrapper a[href] {
+  color: #0563c1;
+  text-decoration: underline;
+  cursor: pointer;
+}
 
 /* ── PDF to Word result + DOCX preview ──────────────────────────────────── */
 .tool-workspace:has(.pdf-word-result-workspace) {

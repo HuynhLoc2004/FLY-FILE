@@ -324,7 +324,47 @@ def _paragraph_align_css(p_el, style_obj) -> str | None:
     return mapping.get(val) if val else None
 
 
-def _run_to_html(doc: Document, r_el, default_pt: float | None = None) -> tuple[str, bool]:
+def _resolve_hyperlink_href(doc: Document, hyperlink_el) -> str | None:
+    r_id = hyperlink_el.get(qn("r:id"))
+    if r_id and r_id in doc.part.rels:
+        rel = doc.part.rels[r_id]
+        target = str(getattr(rel, "target_ref", "") or "").strip()
+        if target:
+            return target
+    anchor = (hyperlink_el.get(qn("w:anchor")) or "").strip()
+    if anchor:
+        return f"#{anchor}"
+    return None
+
+
+def _hyperlink_to_html(doc: Document, hyperlink_el, default_pt: float | None = None) -> tuple[str, bool]:
+    href = _resolve_hyperlink_href(doc, hyperlink_el)
+    inner_parts: list[str] = []
+    has_pb = False
+    for sub_r in hyperlink_el.findall(qn("w:r")):
+        r_html, r_pb = _run_to_html(doc, sub_r, default_pt=default_pt, inside_hyperlink=bool(href))
+        if r_html:
+            inner_parts.append(r_html)
+        if r_pb:
+            has_pb = True
+    inner_html = "".join(inner_parts)
+    if not inner_html:
+        return "", has_pb
+    if href:
+        safe_href = html_lib.escape(href, quote=True)
+        return (
+            f'<a href="{safe_href}" style="color:#0563c1;text-decoration:underline">{inner_html}</a>',
+            has_pb,
+        )
+    return inner_html, has_pb
+
+
+def _run_to_html(
+    doc: Document,
+    r_el,
+    default_pt: float | None = None,
+    inside_hyperlink: bool = False,
+) -> tuple[str, bool]:
     """Convert one <w:r> element into HTML + flag if it emitted an explicit page break."""
     has_page_break = bool(r_el.xpath("./w:br[@w:type='page']"))
     parts: list[str] = []
@@ -361,6 +401,14 @@ def _run_to_html(doc: Document, r_el, default_pt: float | None = None) -> tuple[
             raw_c = (c_el.get(qn("w:val")) or "").strip()
             if re.fullmatch(r"[0-9A-Fa-f]{6}", raw_c) and raw_c.upper() != "AUTO":
                 color_hex = f"#{raw_c}"
+        w_el = r_pr.find(qn("w:w"))
+        if w_el is not None and w_el.get(qn("w:val")):
+            try:
+                scale_val = int(w_el.get(qn("w:val")))
+                if 80 <= scale_val <= 97 and font_size_pt:
+                    font_size_pt = round(font_size_pt * max(0.94, scale_val / 100.0), 1)
+            except (TypeError, ValueError):
+                pass
 
     # Handle inline images inside <w:drawing>
     for blip in r_el.xpath(".//a:blip"):
@@ -396,6 +444,13 @@ def _run_to_html(doc: Document, r_el, default_pt: float | None = None) -> tuple[
                 text_chunks.append("<br/>")
         elif tag == qn("w:cr"):
             text_chunks.append("<br/>")
+        elif tag == qn("w:hyperlink"):
+            # Defensive fallback for malformed DOCXs that nest <w:hyperlink> inside <w:r>
+            hl_html, hl_pb = _hyperlink_to_html(doc, child, default_pt=font_size_pt or default_pt)
+            if hl_html:
+                parts.append(hl_html)
+            if hl_pb:
+                has_page_break = True
 
     text_html = "".join(text_chunks)
     if text_html:
@@ -408,7 +463,7 @@ def _run_to_html(doc: Document, r_el, default_pt: float | None = None) -> tuple[
             styles.append("font-style:italic")
         if underline and strike:
             styles.append("text-decoration:underline line-through")
-        elif underline:
+        elif underline and not inside_hyperlink:
             styles.append("text-decoration:underline")
         elif strike:
             styles.append("text-decoration:line-through")
@@ -500,12 +555,15 @@ def _paragraph_to_html(doc: Document, p_el, style_map: dict, in_table: bool = Fa
             if r_pb:
                 trailing_page_break = True
         elif child.tag == qn("w:hyperlink"):
-            for sub_r in child.findall(qn("w:r")):
-                r_html, r_pb = _run_to_html(doc, sub_r, default_pt=default_pt)
-                if r_html:
-                    inner_parts.append(r_html)
-                if r_pb:
-                    trailing_page_break = True
+            hl_html, hl_pb = _hyperlink_to_html(doc, child, default_pt=default_pt)
+            if hl_html:
+                inner_parts.append(hl_html)
+            if hl_pb:
+                trailing_page_break = True
+        elif child.tag == qn("w:bookmarkStart"):
+            bm_name = (child.get(qn("w:name")) or "").strip()
+            if bm_name and not bm_name.startswith("_"):
+                inner_parts.append(f'<a id="{html_lib.escape(bm_name, quote=True)}"></a>')
 
     content = "".join(inner_parts)
     if not content and trailing_page_break:

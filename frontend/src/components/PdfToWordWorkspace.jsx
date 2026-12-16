@@ -13,48 +13,97 @@ const DOCX_CONTENT_TYPE = 'application/vnd.openxmlformats-officedocument.wordpro
 /**
  * docx-preview's default `ignoreLastRenderedPageBreak: true` turns every OOXML
  * section break (including continuous 1-col / 2-col transitions) into a full
- * blank-looking page card. Turning it off and translating only actual non-
- * continuous section boundaries into page breaks keeps multi-column sections on
- * the same page while preserving real page breaks between pages.
+ * blank-looking page card. Turning it off, translating only actual non-continuous
+ * section boundaries into page breaks, and pairing `nextColumn` 2-col sections
+ * keeps multi-column sections side-by-side on the same page cleanly.
  */
 function prepareDocxPagesForPreview(parsedDoc) {
   const children = parsedDoc?.documentPart?.body?.children;
   const bodyProps = parsedDoc?.documentPart?.body?.props;
   if (!Array.isArray(children) || !children.length) return;
 
-  const sectionParagraphs = children.filter(
-    (el) => el?.type === 'paragraph' && el.sectionProps
-  );
-  if (!sectionParagraphs.length) return;
-
   const hasExplicitPageBreak = (paragraph) =>
-    Array.isArray(paragraph.children) &&
+    Array.isArray(paragraph?.children) &&
     paragraph.children.some(
       (run) =>
         Array.isArray(run?.children) &&
         run.children.some((item) => item?.type === 'break' && item.break === 'page')
     );
 
-  sectionParagraphs.forEach((paragraph, idx) => {
-    const bodyIndex = children.indexOf(paragraph);
-    if (bodyIndex === -1 || bodyIndex >= children.length - 1) return;
-
-    const nextSectProps =
-      idx + 1 < sectionParagraphs.length
-        ? sectionParagraphs[idx + 1].sectionProps
-        : bodyProps;
-    const nextType = nextSectProps?.type;
-    const startsNewPage = nextType !== 'continuous' && nextType !== 'nextColumn';
-    if (!startsNewPage || hasExplicitPageBreak(paragraph)) return;
-
-    if (!Array.isArray(paragraph.children)) {
-      paragraph.children = [];
+  const intervals = [];
+  let startIdx = 0;
+  children.forEach((el, idx) => {
+    if (el?.type === 'paragraph' && el.sectionProps) {
+      intervals.push({
+        startIdx,
+        endIdx: idx,
+        endParagraph: el,
+        props: el.sectionProps,
+      });
+      startIdx = idx + 1;
     }
-    paragraph.children.push({
-      type: 'run',
-      children: [{ type: 'break', break: 'page' }],
-    });
   });
+  if (startIdx < children.length) {
+    intervals.push({
+      startIdx,
+      endIdx: children.length - 1,
+      endParagraph: null,
+      props: bodyProps,
+    });
+  }
+
+  let pairCounter = 0;
+  for (let i = 0; i < intervals.length; i += 1) {
+    const cur = intervals[i];
+    const next = i + 1 < intervals.length ? intervals[i + 1] : null;
+    if (!cur.endParagraph || !next || cur.endIdx >= children.length - 1) continue;
+
+    const nextType = next.props?.type;
+    const startsNewPage = nextType !== 'continuous' && nextType !== 'nextColumn';
+    if (startsNewPage && !hasExplicitPageBreak(cur.endParagraph)) {
+      if (!Array.isArray(cur.endParagraph.children)) {
+        cur.endParagraph.children = [];
+      }
+      cur.endParagraph.children.push({
+        type: 'run',
+        children: [{ type: 'break', break: 'page' }],
+      });
+    } else if (
+      nextType === 'nextColumn' &&
+      cur.props?.columns?.numberOfColumns === 2 &&
+      next.props?.columns?.numberOfColumns === 2 &&
+      !hasExplicitPageBreak(cur.endParagraph)
+    ) {
+      pairCounter += 1;
+      const pairId = String(pairCounter);
+      const rawCols = cur.props.columns.columns;
+      const weights = rawCols
+        ?.map((col) => parseFloat(col?.width))
+        .filter((val) => Number.isFinite(val) && val > 0);
+      const templateCols =
+        weights?.length === 2
+          ? `minmax(0, ${weights[0]}fr) minmax(0, ${weights[1]}fr)`
+          : '';
+      const colGap = cur.props.columns.space || '0pt';
+
+      const tagInterval = (iv, side) => {
+        for (let j = iv.startIdx; j <= iv.endIdx; j += 1) {
+          const node = children[j];
+          if (!node) continue;
+          node.cssStyle = {
+            ...(node.cssStyle || {}),
+            '$data-fly-col': side,
+            '$data-fly-col-pair': pairId,
+            ...(side === 'left' && templateCols ? { '$data-fly-cols': templateCols } : {}),
+            ...(side === 'left' ? { '$data-fly-col-gap': colGap } : {}),
+          };
+        }
+      };
+
+      tagInterval(cur, 'left');
+      tagInterval(next, 'right');
+    }
+  }
 }
 
 
@@ -72,8 +121,10 @@ const PdfToWordWorkspace = () => {
   const inputRef = useRef(null);
   const previewRef = useRef(null);
   const abortControllerRef = useRef(null);
+  const doneTimerRef = useRef(null);
 
   useEffect(() => () => {
+    if (doneTimerRef.current) window.clearTimeout(doneTimerRef.current);
     abortControllerRef.current?.abort();
   }, []);
 
@@ -110,10 +161,41 @@ const PdfToWordWorkspace = () => {
       .then(() => {
         if (cancelled) return;
         container.querySelectorAll('section.docx').forEach((sec) => {
+          const articles = Array.from(sec.children).filter((el) => el.tagName === 'ARTICLE');
+          for (let idx = 0; idx < articles.length - 1; idx += 1) {
+            const leftArt = articles[idx];
+            const rightArt = articles[idx + 1];
+            const leftTag = leftArt.querySelector('[data-fly-col="left"]');
+            const rightTag = rightArt.querySelector('[data-fly-col="right"]');
+            if (
+              leftTag &&
+              rightTag &&
+              leftTag.getAttribute('data-fly-col-pair') === rightTag.getAttribute('data-fly-col-pair')
+            ) {
+              const wrapper = document.createElement('div');
+              wrapper.className = 'docx-two-col-pair';
+              const colsAttr = leftTag.getAttribute('data-fly-cols');
+              const gapAttr = leftTag.getAttribute('data-fly-col-gap');
+              if (colsAttr) wrapper.style.gridTemplateColumns = colsAttr;
+              if (gapAttr) wrapper.style.columnGap = gapAttr;
+              sec.insertBefore(wrapper, leftArt);
+              wrapper.appendChild(leftArt);
+              wrapper.appendChild(rightArt);
+              idx += 1;
+            }
+          }
+
           const hasText = Boolean(sec.textContent?.replace(/\u00a0/g, '').trim());
           const hasVisual = Boolean(sec.querySelector('img, svg, canvas, table'));
           if (!hasText && !hasVisual) {
             sec.remove();
+          }
+        });
+        container.querySelectorAll('a[href]').forEach((anchor) => {
+          const href = anchor.getAttribute('href') || '';
+          if (/^(https?:|mailto:|tel:)/i.test(href)) {
+            anchor.setAttribute('target', '_blank');
+            anchor.setAttribute('rel', 'noopener noreferrer');
           }
         });
         setPreviewStatus('ready');
@@ -168,7 +250,8 @@ const PdfToWordWorkspace = () => {
       setResultName(f.name.replace(/\.pdf$/i, '') + '.docx');
       setProgress(100);
       setLoadingStep('Hoàn thành 100%!');
-      setTimeout(() => setStatus('done'), 300);
+      if (doneTimerRef.current) window.clearTimeout(doneTimerRef.current);
+      doneTimerRef.current = window.setTimeout(() => setStatus('done'), 120);
     } catch (err) {
       if (controller.signal.aborted) return;
       setErrorMsg(formatErrorMessage(err));
