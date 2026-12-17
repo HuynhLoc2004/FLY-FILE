@@ -501,6 +501,61 @@ class PdfToWordContentTests(unittest.TestCase):
         self.assertTrue(any(t.startswith("[12]") and "[13]" not in t for t in para_texts))
         self.assertTrue(any(t.startswith("[13]") for t in para_texts))
 
+    def test_centered_header_emails_accidental_uri_unwrap_and_vmerge_table_fix(self):
+        from docx.enum.text import WD_ALIGN_PARAGRAPH
+        from services.pdf_to_word import _postprocess_pdf2docx_bytes
+
+        pdf = fitz.open()
+        pg = pdf.new_page(width=595, height=842)
+        pg.insert_textbox(fitz.Rect(50, 42, 545, 95), "Development of an Integrated 360 Virtual Tour\nSystem for the Museum of History", fontsize=15, align=1, fontname="tibo")
+        pg.insert_textbox(fitz.Rect(50, 100, 545, 118), "Huynh Tan Loc1, Trinh Vi Thanh1, Tran Thi Minh Khoa1,*", fontsize=10, align=1, fontname="tiro")
+        pg.insert_textbox(fitz.Rect(50, 120, 545, 136), "1Faculty of Information Technology, Industrial University", fontsize=9.5, align=1, fontname="tiit")
+        pg.insert_textbox(fitz.Rect(100, 138, 495, 152), "22686171.loc@student.iuh.edu.vn, 22689411.thanh@student.iuh.edu.vn,", fontsize=8.5, align=1, fontname="tiit")
+        pg.insert_textbox(fitz.Rect(252, 154, 343, 168), "ttmkhoa@iuh.edu.vn", fontsize=8.5, align=1, fontname="tiit")
+        pg.insert_textbox(fitz.Rect(46, 185, 286, 360), "Abstract-- WebGL system for preservation.", fontsize=9.5, fontname="tiro")
+        pg.insert_textbox(fitz.Rect(310, 185, 550, 360), "preservation. Commercial platforms rely on plugins.", fontsize=9.5, fontname="tiro")
+        pg.insert_textbox(fitz.Rect(46, 380, 286, 460), '[14] MongoDB Inc., "MongoDB 7.0 Manual: Document-Oriented Distribut-\ned NoSQL Database Architecture," 2024. Available:\nhttps://www.mongodb.com/docs/v7.0.', fontsize=8.5, fontname="tiro")
+        pg.insert_link({"kind": fitz.LINK_URI, "from": fitz.Rect(46, 392, 286, 422), "uri": "https://www.mongodb.com/docs/v7.0"})
+
+        wdoc = Document(io.BytesIO(convert_pdf_bytes_to_docx_bytes(pdf.tobytes())))
+        pdf.close()
+        header_paras = [p for p in wdoc.paragraphs if any(k in p.text for k in ("Development", "Huynh Tan Loc", "Faculty", "22686171", "ttmkhoa"))]
+        self.assertEqual(len(header_paras), 5)
+        for hp in header_paras:
+            self.assertEqual(hp.alignment, WD_ALIGN_PARAGRAPH.CENTER)
+
+        ref14 = next(p for p in wdoc.paragraphs if "[14]" in p.text)
+        hl_texts = ["".join(t.text or "" for t in h.xpath(".//w:t")).strip() for h in ref14._p if h.tag == qn("w:hyperlink")]
+        self.assertEqual(hl_texts, ["https://www.mongodb.com/docs/v7.0."])
+
+        # Also validate w:vMerge subrow collapse + header gridCol rebalancing in _postprocess_pdf2docx_bytes
+        tdoc = Document()
+        tbl = tdoc.add_table(rows=2, cols=6)
+        for gc, w in zip(tbl._tbl.tblGrid.findall(qn("w:gridCol")), [1300, 900, 750, 620, 700, 730]):
+            gc.set(qn("w:w"), str(w))
+        for j, h in enumerate(["Scenario", "Samples", "Avg (ms)", "Min/Max", "Throughput", "Error (%)"]):
+            tbl.rows[0].cells[j].paragraphs[0].add_run(h).bold = True
+        tbl2 = tdoc.add_table(rows=3, cols=3)
+        for j, h in enumerate(["Evaluation Metric", "Local CPU", "Cloud AI"]):
+            tbl2.rows[0].cells[j].paragraphs[0].add_run(h).bold = True
+        tbl2.rows[1].cells[0].paragraphs[0].add_run("Hardware Re-")
+        tbl2.rows[1].cells[1].paragraphs[0].add_run("Standard CPU,")
+        tbl2.rows[1].cells[2].paragraphs[0].add_run("NVIDIA A100 GPU")
+        tbl2.rows[2].cells[0].paragraphs[0].add_run("source")
+        tbl2.rows[2].cells[1].paragraphs[0].add_run("2GB RAM")
+        tbl2.rows[1].cells[2].merge(tbl2.rows[2].cells[2])
+
+        buf = io.BytesIO()
+        tdoc.save(buf)
+        post_doc = Document(io.BytesIO(_postprocess_pdf2docx_bytes(buf.getvalue())))
+        rebalanced = [int(gc.get(qn("w:w"))) for gc in post_doc.tables[0]._tbl.tblGrid.findall(qn("w:gridCol"))]
+        self.assertGreater(rebalanced[3], 620)
+        self.assertGreater(rebalanced[4], 700)
+        self.assertEqual(len(post_doc.tables[1].rows), 2)
+        self.assertEqual(post_doc.tables[1].rows[1].cells[0].text.strip(), "Hardware Resource")
+        self.assertEqual(post_doc.tables[1].rows[1].cells[1].text.strip(), "Standard CPU, 2GB RAM")
+        self.assertEqual(post_doc.tables[1].rows[1].cells[2].text.strip(), "NVIDIA A100 GPU")
+
 
 if __name__ == "__main__":
     unittest.main()

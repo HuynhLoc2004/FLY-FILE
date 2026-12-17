@@ -103,7 +103,7 @@ async def build_info():
     return {
         "status": "ok",
         "service": "Fly FILE API",
-        "version": "v2.6.1",
+        "version": "v2.6.2",
         "deployment": "production",
         "max_file_size_mb": MAX_FREE_FILE_SIZE_MB,
         "features": [

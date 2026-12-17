@@ -1316,15 +1316,26 @@ def _parse_section_preserving_columns(raw_page, **settings):
     if split_x is None:
         return _PDF2DOCX_ORIG_PARSE_SECTION(raw_page, **settings)
 
+    # Earliest Y where left and right columns actually coexist side-by-side;
+    # any centered header line straddling split_x above this belongs to 1-col header, never Col 1.
+    left_cands = [el for el in active_els if el.bbox[2] <= split_x - 3.0 and (el.bbox[2] - el.bbox[0]) > 4.0]
+    right_cands = [el for el in active_els if el.bbox[0] >= split_x + 3.0 and (el.bbox[2] - el.bbox[0]) > 4.0]
+    first_two_col_y = page_h
+    for le in left_cands:
+        for re_el in right_cands:
+            if min(le.bbox[3], re_el.bbox[3]) - max(le.bbox[1], re_el.bbox[1]) >= 4.0:
+                first_two_col_y = min(first_two_col_y, min(le.bbox[1], re_el.bbox[1]))
+
     def _is_spanning_element(el) -> bool:
-        x0, _y0, x1, _y1 = el.bbox
+        x0, _y0, x1, y1 = el.bbox
         w = x1 - x0
         if w > page_w * 0.28 and x0 < split_x - 6.0 and x1 > split_x + 6.0:
             return True
-        # Centered wide-enough author/subtitle straddling center
+        # Centered author/affiliation/email line straddling center (including narrow wrapped lines above body)
         mid = (x0 + x1) / 2.0
-        if abs(mid - split_x) <= 28.0 and x0 < split_x - 8.0 and x1 > split_x + 8.0 and w > page_w * 0.18:
-            return True
+        if abs(mid - split_x) <= 32.0 and x0 < split_x - 4.0 and x1 > split_x + 4.0:
+            if w > page_w * 0.18 or y1 <= first_two_col_y + 2.0:
+                return True
         return False
 
     crossing_els = [el for el in active_els if _is_spanning_element(el)]
@@ -1702,10 +1713,16 @@ def _install_pdf2docx_section_hook() -> None:
                                 cur_t.endswith(":")
                                 and (nxt_math or ("=" in nxt_t and any(op in nxt_t for op in ("(", "∑", "√", "‖", "/"))) or re.search(r"\(\d+\)\s*$", nxt_t))
                             )
+                            affiliation_break = bool(
+                                not cur_ital
+                                and nxt_ital
+                                and re.match(r"^(?:[¹²³⁴⁵\*]|[1-5](?=[A-ZÀ-Ỹ]))", nxt_t)
+                            )
                             heading_break = (
                                 caption_start
                                 or (cur_was_caption and not nxt_ital)
                                 or nxt_item_start
+                                or affiliation_break
                                 or math_start
                                 or (cur_math and not nxt_math and not nxt_t.startswith(("where", "with", "‖")))
                                 or (cur_is_heading and not nxt_is_heading_cont)
@@ -1972,14 +1989,17 @@ def _install_pdf2docx_section_hook() -> None:
                 # Allow minor baseline jitter (<= 8pt) on centered headings/titles before falling back to NONE+Tabs
                 row_mids = [((r[0].bbox[idx0] + r[-1].bbox[idx1]) / 2.0) for r in rows if r]
                 parent_mid = (bbox[idx0] + bbox[idx1]) / 2.0
+                d_left_blk = (self.bbox[idx0] - bbox[idx0]) * f
+                d_right_blk = (bbox[idx1] - self.bbox[idx1]) * f
                 looks_centered = (
                     bool(row_mids)
                     and len(rows) <= 4
-                    and max(abs(m - parent_mid) for m in row_mids) <= 16.0
-                    and (max(row_mids) - min(row_mids)) <= 8.0
-                    and (rows[0][0].bbox[idx0] - bbox[idx0]) * f >= 12.0
+                    and max(abs(m - parent_mid) for m in row_mids) <= 20.0
+                    and (max(row_mids) - min(row_mids)) <= 8.5
+                    and d_left_blk >= 16.0
+                    and d_right_blk >= 16.0
                 )
-                eff_center_thresh = max(lines_center_aligned_threshold, 8.5) if looks_centered else lines_center_aligned_threshold
+                eff_center_thresh = max(lines_center_aligned_threshold, 20.5) if looks_centered else lines_center_aligned_threshold
 
                 align = _PDF2DOCX_ORIG_TEXTBLOCK_PARSE_ALIGNMENT(
                     self,
@@ -2257,6 +2277,60 @@ def _unwrap_nested_hyperlinks(paragraph) -> bool:
         p_el.remove(child)
         for offset, node in enumerate(replacement_nodes):
             p_el.insert(insert_pos + offset, node)
+        changed = True
+    return changed
+
+
+_REAL_LINK_TOKEN_RE = re.compile(
+    r"(?:https?://|www\.|ftp://|mailto:|doi:\s*10\.|10\.\d{4,}/|arxiv:\s*\d|\S+@\S+\.\S+)",
+    re.I,
+)
+
+
+def _unwrap_accidental_prose_hyperlinks(paragraph) -> bool:
+    """Unwrap non-URL prose words accidentally caught inside a PDF URI rect next to an actual URL."""
+    p_el = paragraph._p
+    hl_els = [el for el in p_el if el.tag == qn("w:hyperlink")]
+    if not hl_els:
+        return False
+
+    para_txt = "".join(t.text or "" for t in p_el.xpath(".//w:t")).strip()
+    has_real_url_in_para = bool(_REAL_LINK_TOKEN_RE.search(para_txt))
+    rid_texts: dict[str, list[str]] = {}
+    for hl in hl_els:
+        rid = hl.get(qn("r:id")) or ""
+        t = "".join(t_el.text or "" for t_el in hl.xpath(".//w:t")).strip()
+        rid_texts.setdefault(rid, []).append(t)
+
+    changed = False
+    for hl in hl_els:
+        rid = hl.get(qn("r:id")) or ""
+        h_txt = "".join(t_el.text or "" for t_el in hl.xpath(".//w:t")).strip()
+        if not h_txt or _REAL_LINK_TOKEN_RE.search(h_txt):
+            continue
+        same_rid_has_real_url = any(_REAL_LINK_TOKEN_RE.search(t) for t in rid_texts.get(rid, []))
+        is_bib_or_has_other_url = has_real_url_in_para and (
+            same_rid_has_real_url or bool(re.match(r"^\[\d{1,3}\]", para_txt))
+        )
+        if not is_bib_or_has_other_url:
+            continue
+
+        # Demote accidental <w:hyperlink> back to normal plain <w:r> runs without underline/Hyperlink style
+        pos = list(p_el).index(hl)
+        p_el.remove(hl)
+        offset = 0
+        for child in list(hl):
+            if child.tag != qn("w:r"):
+                continue
+            hl.remove(child)
+            r_pr = child.find(qn("w:rPr"))
+            if r_pr is not None:
+                for tag in ("w:rStyle", "w:u"):
+                    el = r_pr.find(qn(tag))
+                    if el is not None:
+                        r_pr.remove(el)
+            p_el.insert(pos + offset, child)
+            offset += 1
         changed = True
     return changed
 
@@ -2567,6 +2641,9 @@ def _postprocess_pdf2docx_bytes(docx_bytes: bytes, font_scale_pct: int = 100) ->
                 if _unwrap_nested_hyperlinks(p):
                     changed = True
 
+                if _unwrap_accidental_prose_hyperlinks(p):
+                    changed = True
+
                 if _normalize_marker_spacing_in_paragraph(p):
                     changed = True
 
@@ -2663,20 +2740,43 @@ def _postprocess_pdf2docx_bytes(docx_bytes: bytes, font_scale_pct: int = 100) ->
                     changed = True
 
         def _row_has_border_divider(row_above, row_below) -> bool:
-            for tr in (row_above._tr, row_below._tr):
-                for tc in tr.findall(qn("w:tc")):
+            above_tcs = row_above._tr.findall(qn("w:tc"))
+            below_tcs = row_below._tr.findall(qn("w:tc"))
+            if len(above_tcs) != len(below_tcs):
+                return True
+            for tc_a, tc_b in zip(above_tcs, below_tcs):
+                pr_a = tc_a.find(qn("w:tcPr"))
+                pr_b = tc_b.find(qn("w:tcPr"))
+                gs_a = pr_a.find(qn("w:gridSpan")) if pr_a is not None else None
+                gs_b = pr_b.find(qn("w:gridSpan")) if pr_b is not None else None
+                if (gs_a.get(qn("w:val")) if gs_a is not None else "1") != (gs_b.get(qn("w:val")) if gs_b is not None else "1"):
+                    return True
+                # Only treat a NEW vMerge restart on row_below as starting a distinct block
+                vm_b = pr_b.find(qn("w:vMerge")) if pr_b is not None else None
+                if vm_b is not None and (vm_b.get(qn("w:val")) or "").lower() == "restart":
+                    return True
+                for tr_side, tc in (("w:bottom", tc_a), ("w:top", tc_b)):
                     tc_pr = tc.find(qn("w:tcPr"))
-                    if tc_pr is not None and (tc_pr.find(qn("w:gridSpan")) is not None or tc_pr.find(qn("w:vMerge")) is not None):
-                        return True
                     borders = tc_pr.find(qn("w:tcBorders")) if tc_pr is not None else None
                     if borders is not None:
-                        tag = "w:bottom" if tr is row_above._tr else "w:top"
-                        b_el = borders.find(qn(tag))
+                        b_el = borders.find(qn(tr_side))
                         if b_el is not None:
                             b_val = (b_el.get(qn("w:val")) or "").lower()
                             if b_val not in ("", "none", "nil"):
                                 return True
             return False
+
+        def _row_looks_like_header(row) -> bool:
+            bold_runs = 0
+            total_runs = 0
+            for c in row.cells:
+                for p in c.paragraphs:
+                    for r in _all_paragraph_runs(p):
+                        if r.text and r.text.strip():
+                            total_runs += 1
+                            if r.bold:
+                                bold_runs += 1
+            return total_runs > 0 and bold_runs == total_runs
 
         def _merge_wrapped_table_rows(tbl) -> None:
             nonlocal changed
@@ -2703,7 +2803,8 @@ def _postprocess_pdf2docx_bytes(docx_bytes: bytes, font_scale_pct: int = 100) ->
 
                     p_texts = [" ".join(c_p.text.strip() for c_p in c.paragraphs if c_p.text.strip()) for c in prev_cells]
                     c_texts = [" ".join(c_p.text.strip() for c_p in c.paragraphs if c_p.text.strip()) for c in cur_cells]
-                    non_empty_cur = [i for i, t in enumerate(c_texts) if t]
+                    shared_vmerge_cols = [i for i in range(len(cur_cells)) if prev_cells[i]._tc is cur_cells[i]._tc]
+                    non_empty_cur = [i for i, t in enumerate(c_texts) if t and prev_cells[i]._tc is not cur_cells[i]._tc]
                     non_empty_prev = [i for i, t in enumerate(p_texts) if t]
                     if not non_empty_cur or not non_empty_prev:
                         continue
@@ -2718,24 +2819,31 @@ def _postprocess_pdf2docx_bytes(docx_bytes: bytes, font_scale_pct: int = 100) ->
                         and bool(p_texts[non_empty_cur[0]])
                         and c_texts[non_empty_cur[0]].startswith("(")
                     )
-                    any_hyphen_or_comma = any(
-                        p_texts[i].endswith(("-", ",", "/")) or p_texts[i].endswith("(")
+                    any_hyphen_comma_or_lower = any(
+                        p_texts[i].endswith(("-", ",", "/"))
+                        or p_texts[i].endswith("(")
+                        or (c_texts[i] and c_texts[i][0].islower())
                         for i in non_empty_cur
                         if p_texts[i]
                     )
                     sparse_wrap = len(non_empty_cur) <= max(1, len(cur_cells) // 2) and len(non_empty_cur) < len(non_empty_prev)
                     full_width_hyphen_wrap = (
                         len(non_empty_cur) <= len(non_empty_prev)
-                        and any_hyphen_or_comma
+                        and any_hyphen_comma_or_lower
                         and all(p_texts[i] for i in non_empty_cur)
-                        and all(len(c_texts[i]) <= 36 for i in non_empty_cur)
+                        and all(len(c_texts[i]) <= 40 for i in non_empty_cur)
                     )
-                    if len(rows) == 2 and not (single_sparse_paren or full_width_hyphen_wrap):
+                    # If pdf2docx emitted w:vMerge on a column between r_prev and r_cur, they are literally one wrapped row!
+                    vmerge_subrow = bool(shared_vmerge_cols) and not _row_looks_like_header(r_prev) and all(
+                        p_texts[i] for i in non_empty_cur
+                    )
+                    if len(rows) == 2 and not (single_sparse_paren or full_width_hyphen_wrap or vmerge_subrow):
                         continue
                     continuation_ok = (
-                        single_sparse_paren
-                        or (sparse_wrap and (all_start_cont or any_hyphen_or_comma))
-                        or full_width_hyphen_wrap
+                        vmerge_subrow
+                        or single_sparse_paren
+                        or (sparse_wrap and (all_start_cont or any_hyphen_comma_or_lower) and not _row_looks_like_header(r_prev))
+                        or (full_width_hyphen_wrap and not _row_looks_like_header(r_prev))
                     )
                     if not continuation_ok:
                         continue
@@ -2761,6 +2869,78 @@ def _postprocess_pdf2docx_bytes(docx_bytes: bytes, font_scale_pct: int = 100) ->
                     merged_indices = True
                     break
 
+        def _rebalance_table_header_widths(tbl) -> None:
+            nonlocal changed
+            rows = list(tbl.rows)
+            if not rows or len(tbl.columns) < 3:
+                return
+            tbl_grid = tbl._tbl.find(qn("w:tblGrid"))
+            if tbl_grid is None:
+                return
+            grid_cols = tbl_grid.findall(qn("w:gridCol"))
+            if len(grid_cols) != len(tbl.columns):
+                return
+            widths = [int(gc.get(qn("w:w")) or 0) for gc in grid_cols]
+            if any(w <= 0 for w in widths):
+                return
+
+            first_tcs = rows[0]._tr.findall(qn("w:tc"))
+            if len(first_tcs) != len(widths):
+                return
+
+            req_twips = [0] * len(widths)
+            for j, cell in enumerate(rows[0].cells):
+                txt = " ".join(p.text.strip() for p in cell.paragraphs if p.text.strip())
+                tokens = [tok for tok in txt.split() if tok]
+                if not tokens:
+                    continue
+                longest = max(tokens, key=len)
+                try:
+                    tok_pt = fitz.get_text_length(longest, fontname="tibo", fontsize=8.5)
+                except Exception:
+                    tok_pt = len(longest) * 4.8
+                # 72 twips left+right padding + 80 twips browser/Word metric slack
+                req_twips[j] = int(round(tok_pt * 20)) + 160
+
+            adjusted = list(widths)
+            for j in range(len(adjusted)):
+                deficit = req_twips[j] - adjusted[j]
+                if deficit <= 0 or deficit > 360:
+                    continue
+                # Borrow excess width only from wider columns that still retain generous margin
+                donors = sorted(
+                    range(len(adjusted)),
+                    key=lambda d: adjusted[d] - max(req_twips[d], 480),
+                    reverse=True,
+                )
+                for d in donors:
+                    if d == j or deficit <= 0:
+                        continue
+                    spare = adjusted[d] - max(req_twips[d] + 120, 520)
+                    if spare <= 40:
+                        continue
+                    take = min(deficit, spare)
+                    adjusted[d] -= take
+                    adjusted[j] += take
+                    deficit -= take
+
+            if adjusted == widths:
+                return
+            for gc, new_w in zip(grid_cols, adjusted):
+                gc.set(qn("w:w"), str(new_w))
+            for r in rows:
+                tcs = r._tr.findall(qn("w:tc"))
+                if len(tcs) != len(adjusted):
+                    continue
+                for tc, new_w in zip(tcs, adjusted):
+                    tc_pr = tc.find(qn("w:tcPr"))
+                    if tc_pr is None:
+                        continue
+                    tc_w = tc_pr.find(qn("w:tcW"))
+                    if tc_w is not None and tc_w.get(qn("w:type")) in (None, "dxa"):
+                        tc_w.set(qn("w:w"), str(new_w))
+            changed = True
+
         def _process_tables(tables) -> None:
             nonlocal changed
             for tbl in list(tables):
@@ -2772,6 +2952,7 @@ def _postprocess_pdf2docx_bytes(docx_bytes: bytes, font_scale_pct: int = 100) ->
                     continue
                 _compact_table_margins(tbl)
                 _merge_wrapped_table_rows(tbl)
+                _rebalance_table_header_widths(tbl)
                 # Fold an immediately following tiny orphan wrap (e.g. 'MB)' or 'view)') into an unclosed cell of the last row
                 nxt_sib = tbl._tbl.getnext()
                 if nxt_sib is not None and nxt_sib.tag == qn("w:p") and tbl.rows:
