@@ -418,10 +418,13 @@ class PdfToWordContentTests(unittest.TestCase):
         links = [r.target_ref for r in wdoc.part.rels.values() if "hyperlink" in r.reltype]
         self.assertIn("https://www.mongodb.com/docs/atlas/overview/", links)
 
-        self.assertGreaterEqual(len(wdoc.tables), 3)
+        self.assertEqual(len(wdoc.tables), 2)
         self.assertEqual(wdoc.tables[0].rows[1].cells[2].text.strip(), "2560 x 1280 (0.78 MB)")
-        self.assertEqual(len(wdoc.tables[2].rows), 1)
-        self.assertEqual(wdoc.tables[2].rows[0].cells[0].text.strip(), "Hardware Resource")
+        self.assertEqual(len(wdoc.tables[1].rows), 2)
+        self.assertEqual(wdoc.tables[1].rows[0].cells[0].text.strip(), "Evaluation Metric")
+        self.assertEqual(wdoc.tables[1].rows[1].cells[0].text.strip(), "Hardware Resource")
+        self.assertEqual(wdoc.tables[1].rows[1].cells[1].text.strip(), "Standard CPU, 2GB RAM")
+        self.assertEqual(wdoc.tables[1].rows[1].cells[2].text.strip(), "NVIDIA A100 GPU")
 
     def test_multipage_25_page_document_preserves_columns_and_links(self):
         doc25 = fitz.open()
@@ -555,6 +558,190 @@ class PdfToWordContentTests(unittest.TestCase):
         self.assertEqual(post_doc.tables[1].rows[1].cells[0].text.strip(), "Hardware Resource")
         self.assertEqual(post_doc.tables[1].rows[1].cells[1].text.strip(), "Standard CPU, 2GB RAM")
         self.assertEqual(post_doc.tables[1].rows[1].cells[2].text.strip(), "NVIDIA A100 GPU")
+
+    def test_row_anchor_booktabs_tables_centered_title_uniform_refs_and_30_page_scale(self):
+        from docx.enum.text import WD_ALIGN_PARAGRAPH
+
+        pdf = fitz.open()
+        pg = pdf.new_page(width=595, height=842)
+
+        # Full-width Line-1 centered title + shorter centered Line-2
+        pg.insert_textbox(
+            fitz.Rect(46, 36, 549, 88),
+            "Development of an Integrated 360 Virtual Tour and 3D Digital Heritage\nSystem for the Ho Chi Minh City Museum of History",
+            fontsize=13.5,
+            align=1,
+            fontname="tibo",
+        )
+        pg.insert_textbox(
+            fitz.Rect(46, 92, 549, 112),
+            "Huynh Tan Loc1, Trinh Vi Thanh1, Tran Thi Minh Khoa1,*",
+            fontsize=10,
+            align=1,
+            fontname="tiro",
+        )
+        pg.insert_textbox(
+            fitz.Rect(46, 114, 549, 132),
+            "1Faculty of Information Technology, Industrial University of Ho Chi Minh City",
+            fontsize=9,
+            align=1,
+            fontname="tiit",
+        )
+
+        # Left column: TABLE II (6 staggered data rows + header)
+        t2_cols = [(42, 118), (120, 202), (204, 286)]
+        pg.draw_line((42, 178), (286, 178), width=0.8)
+        for (x0, x1), h in zip(t2_cols, ["Evaluation Metric", "Local CPU", "Cloud AI"]):
+            pg.insert_textbox(fitz.Rect(x0, 180, x1, 208), h, fontsize=8, align=1, fontname="tibo")
+        pg.draw_line((42, 209), (286, 209), width=0.5)
+        t2_rows = [
+            (212, 238, ["Generation Time", "~6 - 10 mins (CPU)", "~45 - 60 sec (4-view)"]),
+            (242, 270, ["Hardware Re-\nsource", "Standard CPU,\n2GB RAM", "NVIDIA A100 GPU"]),
+            (274, 298, ["API & Server Cost", "Zero Cost", "Cloud GPU quota"]),
+            (302, 330, ["Geometric Com-\nplexity", "Flat / low-relief", "Full statues"]),
+            (334, 362, ["Texture & Output\nSize", "4096px (~1.5 MB)", "PBR maps"]),
+            (366, 390, ["Offline Capability", "100% Offline", "Requires Internet"]),
+        ]
+        for y0, y1, vals in t2_rows:
+            for (x0, x1), v in zip(t2_cols, vals):
+                pg.insert_textbox(fitz.Rect(x0, y0, x1, y1), v, fontsize=8, align=0, fontname="tiro")
+        pg.draw_line((42, 392), (286, 392), width=0.8)
+
+        # Left column below TABLE II: mixed 2-line and 3-line hanging-indent references
+        ref_y = 430.0
+        ref_entries = [
+            ("[6]", ["Author A, Author B, \"Three-Line Digital Heritage", "Photogrammetry Reconstruction Benchmark for", "Vietnamese Cultural Museums,\" IEEE Access, 2024."]),
+            ("[7]", ["Author C, \"Two-Line WebGL Panorama Viewer", "Framework for Interactive Tours,\" ACM, 2024."]),
+            ("[8]", ["Author D, Author E, \"Three-Line Load Testing and", "Rate Limiting Resilience Evaluation for High", "Traffic Heritage Portals,\" Springer, 2025."]),
+            ("[10]", ["Author F, \"Two-Line Distributed NoSQL Metadata", "Indexing Architecture,\" O'Reilly Media, 2025."]),
+        ]
+        for tag, lines in ref_entries:
+            pg.insert_text((42.0, ref_y), f"{tag} {lines[0]}", fontsize=8.5, fontname="tiro")
+            for sub in lines[1:]:
+                ref_y += 10.5
+                pg.insert_text((58.0, ref_y), sub, fontsize=8.5, fontname="tiro")
+            ref_y += 14.0
+
+        # Right column: TABLE I (4 cols with MB) and 12-view wraps)
+        t1_cols = [(308, 362), (364, 434), (436, 482), (484, 553)]
+        pg.draw_line((308, 178), (553, 178), width=0.8)
+        for (x0, x1), h in zip(t1_cols, ["Modality", "Input / Frames", "VPS Time", "Output Size"]):
+            pg.insert_textbox(fitz.Rect(x0, 180, x1, 208), h, fontsize=8, align=1, fontname="tibo")
+        pg.draw_line((308, 209), (553, 209), width=0.5)
+        t1_rows = [
+            (212, 240, ["Local Photo", "17 -> 12 sharp", "42.49 s", "2560 x 1280 (0.78\nMB)"]),
+            (244, 272, ["Scan Video", "20 -> 19 frames", "19.00 s", "2560 x 1280 (0.53\nMB)"]),
+            (276, 306, ["Live Scan", "7 (8-view) / 11 (12-\nview)", "4.32 s / 6.42 s", "2560 x 1280 (0.49\nMB)"]),
+            (310, 338, ["Webcam", "16 views (loop)", "40.09 s", "2560 x 1280 (0.53\nMB)"]),
+        ]
+        for y0, y1, vals in t1_rows:
+            for (x0, x1), v in zip(t1_cols, vals):
+                pg.insert_textbox(fitz.Rect(x0, y0, x1, y1), v, fontsize=8, align=1, fontname="tiro")
+        pg.draw_line((308, 340), (553, 340), width=0.8)
+
+        # Right column: TABLE III (6 cols JMETER with multi-line Scenario and 30.15% (429))
+        t3_cols = [(308, 376), (377, 411), (412, 441), (442, 478), (479, 518), (519, 553)]
+        pg.draw_line((308, 396), (553, 396), width=0.8)
+        for (x0, x1), h in zip(t3_cols, ["Scenario", "Samples", "Avg\n(ms)", "Min/Max", "Through-\nput", "Error\n(%)"]):
+            pg.insert_textbox(fitz.Rect(x0, 398, x1, 428), h, fontsize=7.5, align=1, fontname="tibo")
+        pg.draw_line((308, 429), (553, 429), width=0.5)
+        t3_rows = [
+            (432, 470, ["50 users / 25\ns (5\nloops)", "500", "26", "8 / 382", "20.2 req/s", "0.00%"]),
+            (474, 512, ["1,000 users /\n120 s\n(1 loop)", "2,000", "54", "8 / 365", "16.7 req/s", "0.00%"]),
+            (516, 554, ["1,000 users /\n30 s\n(1-IP burst)", "2,000", "87", "4 / 2,293", "66.9 req/s", "30.15%\n(429)"]),
+        ]
+        for y0, y1, vals in t3_rows:
+            for (x0, x1), v in zip(t3_cols, vals):
+                pg.insert_textbox(fitz.Rect(x0, y0, x1, y1), v, fontsize=7.5, align=1, fontname="tiro")
+        pg.draw_line((308, 556), (553, 556), width=0.8)
+
+        wdoc = Document(io.BytesIO(convert_pdf_bytes_to_docx_bytes(pdf.tobytes())))
+        pdf.close()
+
+        # 1. Full-width Line-1 title must be centered
+        title_p = next(p for p in wdoc.paragraphs if "Development of an Integrated" in p.text)
+        self.assertEqual(title_p.alignment, WD_ALIGN_PARAGRAPH.CENTER)
+
+        # 2. All 3 tables intact with uniform font sizes (no 12pt unstyled run explosion)
+        self.assertEqual(len(wdoc.tables), 3)
+        by_cols = {len(t.columns): t for t in wdoc.tables}
+        self.assertEqual(set(by_cols.keys()), {3, 4, 6})
+
+        tbl1 = by_cols[4]
+        self.assertEqual(len(tbl1.rows), 5)
+        t1_all = "\n".join(c.text.strip() for r in tbl1.rows for c in r.cells)
+        self.assertIn("2560 x 1280 (0.78 MB)", t1_all)
+        self.assertIn("12-view", t1_all)
+        self.assertNotIn("MB) 2560", t1_all)
+        t1_sizes = {round(r.font.size.pt, 1) for row in tbl1.rows for c in row.cells for p in c.paragraphs for r in p.runs if r.text.strip() and r.font.size}
+        self.assertEqual(t1_sizes, {8.0})
+
+        tbl2 = by_cols[3]
+        self.assertEqual(len(tbl2.rows), 7)
+        row_map = {r.cells[0].text.strip(): r.cells[2].text.strip() for r in tbl2.rows[1:]}
+        self.assertEqual(row_map.get("Hardware Resource"), "NVIDIA A100 GPU")
+        self.assertEqual(row_map.get("API & Server Cost"), "Cloud GPU quota")
+        self.assertEqual(row_map.get("Geometric Complexity"), "Full statues")
+        self.assertEqual(row_map.get("Offline Capability"), "Requires Internet")
+        t2_sizes = {round(r.font.size.pt, 1) for row in tbl2.rows for c in row.cells for p in c.paragraphs for r in p.runs if r.text.strip() and r.font.size}
+        self.assertEqual(t2_sizes, {8.0})
+
+        tbl3 = by_cols[6]
+        self.assertEqual(len(tbl3.rows), 4)
+        self.assertIn("1,000 users", tbl3.rows[2].cells[0].text)
+        self.assertIn("(1 loop)", tbl3.rows[2].cells[0].text)
+        self.assertIn("30.15%", tbl3.rows[3].cells[5].text)
+        self.assertIn("(429)", tbl3.rows[3].cells[5].text)
+        t3_sizes = {round(r.font.size.pt, 1) for row in tbl3.rows for c in row.cells for p in c.paragraphs for r in p.runs if r.text.strip() and r.font.size}
+        self.assertEqual(t3_sizes, {7.5})
+
+        # 3. 2-line and 3-line bibliography items share identical hanging indent
+        ref_paras = [p for p in wdoc.paragraphs if any(p.text.strip().startswith(tag) for tag in ("[6]", "[7]", "[8]", "[10]"))]
+        self.assertEqual(len(ref_paras), 4)
+        indents = {
+            (
+                round(p.paragraph_format.left_indent.pt, 1) if p.paragraph_format.left_indent else 0.0,
+                round(p.paragraph_format.first_line_indent.pt, 1) if p.paragraph_format.first_line_indent else 0.0,
+            )
+            for p in ref_paras
+        }
+        self.assertEqual(len(indents), 1)
+        li, fi = next(iter(indents))
+        self.assertGreater(li, 8.0)
+        self.assertLess(fi, -8.0)
+
+        # 4. 30-page scalability: mixed 2-column + booktabs table + hyperlink on every page
+        doc30 = fitz.open()
+        for idx in range(30):
+            p30 = doc30.new_page(width=595, height=842)
+            p30.insert_textbox(fitz.Rect(42, 40, 553, 72), f"Chapter {idx + 1}: Multi-Page Scale Evaluation", fontsize=13, align=1, fontname="tibo")
+            p30.insert_textbox(
+                fitz.Rect(42, 92, 286, 260),
+                f"Page {idx + 1} analysis text with link https://example.org/p/{idx + 1} preserved across columns.",
+                fontsize=9.5,
+                fontname="tiro",
+            )
+            p30.insert_link({"kind": fitz.LINK_URI, "from": fitz.Rect(42, 92, 260, 128), "uri": f"https://example.org/p/{idx + 1}"})
+            cols30 = [(308, 390), (392, 472), (474, 553)]
+            p30.draw_line((308, 92), (553, 92), width=0.8)
+            for (x0, x1), h in zip(cols30, ["Metric", "Local CPU", "Cloud GPU"]):
+                p30.insert_textbox(fitz.Rect(x0, 94, x1, 118), h, fontsize=8, align=1, fontname="tibo")
+            p30.draw_line((308, 120), (553, 120), width=0.5)
+            for y0, y1, vals in [
+                (122, 150, ["Hardware Re-\nsource", "Standard CPU,\n2GB RAM", "NVIDIA A100"]),
+                (154, 182, ["Output Size", "2560 x 1280 (0.53\nMB)", "PBR maps"]),
+            ]:
+                for (x0, x1), v in zip(cols30, vals):
+                    p30.insert_textbox(fitz.Rect(x0, y0, x1, y1), v, fontsize=8, align=0, fontname="tiro")
+            p30.draw_line((308, 184), (553, 184), width=0.8)
+        pdf30_bytes = doc30.tobytes()
+        doc30.close()
+
+        wdoc30 = Document(io.BytesIO(convert_pdf_bytes_to_docx_bytes(pdf30_bytes)))
+        links30 = [r.target_ref for r in wdoc30.part.rels.values() if "hyperlink" in r.reltype]
+        self.assertEqual(len(wdoc30.tables), 30)
+        self.assertEqual(len(links30), 30)
+        self.assertTrue(all(len(t.rows) == 3 for t in wdoc30.tables))
 
 
 if __name__ == "__main__":

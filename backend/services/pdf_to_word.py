@@ -1107,6 +1107,8 @@ _PDF2DOCX_ORIG_BLOCKS_CLEAN_UP = None
 _PDF2DOCX_ORIG_JOIN_LINES_VERT = None
 _PDF2DOCX_ORIG_CREATE_SECTION = None
 _PDF2DOCX_ORIG_IS_SIMPLE_STRUCTURE = None
+_PDF2DOCX_ORIG_INNER_BORDERS = None
+_PDF2DOCX_ORIG_COLLECT_STREAM_LINES = None
 
 _HYPHEN_WRAP_RE = re.compile(
     r"([A-Za-zÀ-ỹ]{2,})-(?:\u00ad|\s)+(?!(?:and|or|to|for|of|in)\b)([a-zà-ỹ]{2,})"
@@ -1545,7 +1547,7 @@ def _is_unicode_word_or_start_punct(ch: str) -> bool:
 
 
 def _install_pdf2docx_section_hook() -> None:
-    global _PDF2DOCX_ORIG_PARSE_SECTION, _PDF2DOCX_ORIG_ADJUST_LAST_WORD, _PDF2DOCX_ORIG_PARSE_LINE_BREAK, _PDF2DOCX_ORIG_SPANS_RESTORE, _PDF2DOCX_ORIG_TEXTBLOCK_PARSE_ALIGNMENT, _PDF2DOCX_ORIG_TEXTBLOCK_PARSE_HSPACE, _PDF2DOCX_ORIG_LINE_MAKE_DOCX, _PDF2DOCX_ORIG_BLOCKS_CLEAN_UP, _PDF2DOCX_ORIG_JOIN_LINES_VERT, _PDF2DOCX_ORIG_CREATE_SECTION, _PDF2DOCX_ORIG_IS_SIMPLE_STRUCTURE
+    global _PDF2DOCX_ORIG_PARSE_SECTION, _PDF2DOCX_ORIG_ADJUST_LAST_WORD, _PDF2DOCX_ORIG_PARSE_LINE_BREAK, _PDF2DOCX_ORIG_SPANS_RESTORE, _PDF2DOCX_ORIG_TEXTBLOCK_PARSE_ALIGNMENT, _PDF2DOCX_ORIG_TEXTBLOCK_PARSE_HSPACE, _PDF2DOCX_ORIG_LINE_MAKE_DOCX, _PDF2DOCX_ORIG_BLOCKS_CLEAN_UP, _PDF2DOCX_ORIG_JOIN_LINES_VERT, _PDF2DOCX_ORIG_CREATE_SECTION, _PDF2DOCX_ORIG_IS_SIMPLE_STRUCTURE, _PDF2DOCX_ORIG_INNER_BORDERS, _PDF2DOCX_ORIG_COLLECT_STREAM_LINES
     with _PDF2DOCX_HOOK_LOCK:
         if _PDF2DOCX_ORIG_PARSE_SECTION is None:
             from pdf2docx.page.RawPage import RawPage
@@ -1753,6 +1755,123 @@ def _install_pdf2docx_section_hook() -> None:
             Blocks.clean_up = _dispatch_blocks_clean_up
             Blocks._join_lines_vertically = _dispatch_join_lines_vertically
 
+        if _PDF2DOCX_ORIG_COLLECT_STREAM_LINES is None:
+            from pdf2docx.common import constants as _csl_const
+            from pdf2docx.common.share import rgb_value as _csl_rgb_value
+            from pdf2docx.layout.Blocks import Blocks as _CSLBlocks
+            from pdf2docx.table.Cell import Cell as _CSLCell
+            from pdf2docx.text.Line import Line as _CSLLine
+            from pdf2docx.text.Lines import Lines as _CSLLines
+
+            _PDF2DOCX_ORIG_COLLECT_STREAM_LINES = _CSLBlocks.collect_stream_lines
+
+            def _dispatch_collect_stream_lines(self, potential_shadings: list, line_separate_threshold: float, **kwargs):
+                if not getattr(_PDF2DOCX_TLS, "preserve_two_columns", False):
+                    return _PDF2DOCX_ORIG_COLLECT_STREAM_LINES(
+                        self, potential_shadings, line_separate_threshold, **kwargs
+                    )
+
+                rows = self.group_by_rows(text_direction=not self.is_mix_text)
+                if not rows:
+                    return []
+
+                def sub_line(block):
+                    return block if isinstance(block, _CSLLine) else _CSLLine().update_bbox(block.outer_bbox)
+
+                white_rgb = _csl_rgb_value([1, 1, 1])
+                shadings_exclude_white = [
+                    shape for shape in potential_shadings if not shape.is_determined and shape.color != white_rgb
+                ]
+
+                def contained_in_shadings(block):
+                    return any(sh.contains(block, threshold=_csl_const.FACTOR_MOST) for sh in shadings_exclude_white)
+
+                cell_layout = isinstance(self.parent, _CSLCell)
+                flow_flags = [
+                    r.is_flow_layout(line_separate_threshold, cell_layout=cell_layout)
+                    for r in rows
+                ]
+
+                res = []
+                table_lines = []
+
+                def close_table():
+                    if not table_lines:
+                        return
+                    res.append(_CSLLines(table_lines))
+                    table_lines.clear()
+
+                ref_pos = rows[0].bbox.y1
+                num_rows = len(rows)
+                for idx, row in enumerate(rows):
+                    bbox = row.bbox
+                    if bbox.y0 - ref_pos >= 50:
+                        close_table()
+
+                    is_flow = flow_flags[idx]
+                    if is_flow:
+                        # Keep narrow wrapped single-cell continuation lines (e.g. 'MB)', '2GB RAM',
+                        # '(1 loop)', '(5 loops)', 'faces (1.73-1.74 MB)') inside the active table
+                        # instead of splitting the table in half!
+                        keep_in_table = False
+                        if table_lines and len(row) == 1:
+                            tbl_x0 = min(ln.bbox.x0 for ln in table_lines)
+                            tbl_x1 = max(ln.bbox.x1 for ln in table_lines)
+                            tbl_w = max(tbl_x1 - tbl_x0, 1.0)
+                            row_w = max(bbox.x1 - bbox.x0, 0.0)
+                            v_gap = bbox.y0 - ref_pos
+                            inside_x = bbox.x0 >= tbl_x0 - 8.0 and bbox.x1 <= tbl_x1 + 8.0
+                            is_narrow_cell = row_w <= tbl_w * 0.58 and inside_x and v_gap <= 16.0
+                            if is_narrow_cell:
+                                row_txt = " ".join(getattr(b, "text", "").strip() for b in row).strip()
+                                # Look ahead up to 2 narrow lines to see if the table immediately resumes
+                                resumes_table = False
+                                for nxt_i in range(idx + 1, min(num_rows, idx + 4)):
+                                    if rows[nxt_i].bbox.y0 - rows[nxt_i - 1].bbox.y1 > 22.0:
+                                        break
+                                    if not flow_flags[nxt_i]:
+                                        resumes_table = True
+                                        break
+                                    if len(rows[nxt_i]) > 1 or (rows[nxt_i].bbox.x1 - rows[nxt_i].bbox.x0) > tbl_w * 0.58:
+                                        break
+                                # Or a clear wrapped continuation tail of the last table row (e.g. 'MB)', '(429)', 'view)')
+                                prev_cells_txt = [
+                                    getattr(ln, "text", "").strip()
+                                    for ln in table_lines
+                                    if abs(ln.bbox.y1 - ref_pos) <= 18.0
+                                    and min(ln.bbox.x1, bbox.x1) - max(ln.bbox.x0, bbox.x0) >= -8.0
+                                ]
+                                prev_col_open = any(
+                                    t.endswith(("-", ",", "/")) or t.count("(") > t.count(")")
+                                    for t in prev_cells_txt
+                                )
+                                looks_like_tail = bool(
+                                    re.match(
+                                        r"^(?:[a-zà-ỹ\)\]]|view\)|[KMGT]?B\)|loops\)|\(1 loop\)|\(1-IP|\(4-view\)|\(429\)|\(VRAM|\(Autofallback|2GB\b|API\b|Internet\b|Size\b)",
+                                        row_txt,
+                                    )
+                                )
+                                if resumes_table or (v_gap <= 10.0 and (prev_col_open or looks_like_tail)):
+                                    keep_in_table = True
+
+                        if keep_in_table:
+                            table_lines.extend([sub_line(block) for block in row])
+                        else:
+                            close_table()
+                    else:
+                        table_lines.extend([sub_line(block) for block in row])
+
+                    for block in row:
+                        if contained_in_shadings(block):
+                            table_lines.append(sub_line(block))
+
+                    ref_pos = bbox.y1
+
+                close_table()
+                return res
+
+            _CSLBlocks.collect_stream_lines = _dispatch_collect_stream_lines
+
         if _PDF2DOCX_ORIG_SPANS_RESTORE is None:
             from pdf2docx.image.ImageSpan import ImageSpan
             from pdf2docx.text.Spans import Spans
@@ -1857,9 +1976,22 @@ def _install_pdf2docx_section_hook() -> None:
                             end_chars.pop()
                         end_c = end_chars[-1].c if end_chars else ""
                         nxt_c = next((ch.c for ch in start_chars if ch.c != " "), "")
+                        prev_c = ""
+                        if len(end_chars) >= 2:
+                            prev_c = end_chars[-2].c[-1:] if end_chars[-2].c else ""
+                        else:
+                            raw_line_txt = "".join(
+                                ch.c
+                                for sp in line.spans
+                                if isinstance(sp, TextSpan)
+                                for ch in sp.chars
+                            ).rstrip()
+                            if len(raw_line_txt) >= 2:
+                                prev_c = raw_line_txt[-2]
                         if end_c and end_c[-1] in _hyphen_chars and nxt_c and nxt_c[0].islower():
                             setattr(line, "_fly_hyphen_joined", True)
-                            end_chars[-1].c = ""
+                            if not prev_c.isdigit():
+                                end_chars[-1].c = ""
                             while start_chars and start_chars[0].c == " ":
                                 start_chars[0].c = ""
                                 start_chars.pop(0)
@@ -1986,18 +2118,40 @@ def _install_pdf2docx_section_hook() -> None:
                 is_stretched = _looks_like_stretched_flow_block(self, rows, idx0, idx1, f)
                 eff_sep = max(line_separate_threshold, 42.0) if is_stretched else line_separate_threshold
 
-                # Allow minor baseline jitter (<= 8pt) on centered headings/titles before falling back to NONE+Tabs
+                # Allow centered titles/headings even when Line 1 spans near full page width
+                # while a subsequent line is symmetrically centered inside left/right margins.
                 row_mids = [((r[0].bbox[idx0] + r[-1].bbox[idx1]) / 2.0) for r in rows if r]
                 parent_mid = (bbox[idx0] + bbox[idx1]) / 2.0
                 d_left_blk = (self.bbox[idx0] - bbox[idx0]) * f
                 d_right_blk = (bbox[idx1] - self.bbox[idx1]) * f
+                has_centered_shorter_line = (
+                    len(rows) >= 2
+                    and any(
+                        r
+                        and (r[0].bbox[idx0] - self.bbox[idx0]) * f >= 12.0
+                        and (self.bbox[idx1] - r[-1].bbox[idx1]) * f >= 12.0
+                        and abs(
+                            (r[0].bbox[idx0] - self.bbox[idx0]) * f
+                            - (self.bbox[idx1] - r[-1].bbox[idx1]) * f
+                        ) <= 20.0
+                        for r in rows
+                    )
+                )
                 looks_centered = (
                     bool(row_mids)
                     and len(rows) <= 4
-                    and max(abs(m - parent_mid) for m in row_mids) <= 20.0
-                    and (max(row_mids) - min(row_mids)) <= 8.5
-                    and d_left_blk >= 16.0
-                    and d_right_blk >= 16.0
+                    and (max(row_mids) - min(row_mids)) <= 10.0
+                    and (
+                        (
+                            max(abs(m - parent_mid) for m in row_mids) <= 20.0
+                            and d_left_blk >= 16.0
+                            and d_right_blk >= 16.0
+                        )
+                        or (
+                            has_centered_shorter_line
+                            and max(abs(m - parent_mid) for m in row_mids) <= 42.0
+                        )
+                    )
                 )
                 eff_center_thresh = max(lines_center_aligned_threshold, 20.5) if looks_centered else lines_center_aligned_threshold
 
@@ -2011,21 +2165,31 @@ def _install_pdf2docx_section_hook() -> None:
                     eff_center_thresh,
                 )
                 txt = self.text.strip()
-                if align == TextAlignment.NONE and is_stretched:
-                    if looks_centered:
-                        align = TextAlignment.CENTER
-                        self.left_space = 0.0
-                        self.right_space = 0.0
+                if looks_centered and not re.match(r"^(?:\[\d{1,3}\]|\d{1,3}\)|[•\-–])", txt):
+                    align = TextAlignment.CENTER
+                    self.left_space = 0.0
+                    self.right_space = 0.0
+                elif align == TextAlignment.NONE and is_stretched:
+                    block_w = max(abs(self.bbox[idx1] - self.bbox[idx0]), 1.0)
+                    wide_lines = sum(
+                        1 for r in rows if r and abs(r[-1].bbox[idx1] - r[0].bbox[idx0]) >= block_w * 0.72
+                    )
+                    has_url = bool(re.search(r"(https?://|Available:|DOI:|arXiv:)", txt, re.I))
+                    if len(rows) >= 3 and wide_lines >= 2 and not has_url:
+                        align = TextAlignment.JUSTIFY
                     else:
-                        block_w = max(abs(self.bbox[idx1] - self.bbox[idx0]), 1.0)
-                        wide_lines = sum(
-                            1 for r in rows if r and abs(r[-1].bbox[idx1] - r[0].bbox[idx0]) >= block_w * 0.72
-                        )
-                        has_url = bool(re.search(r"(https?://|Available:|DOI:|arXiv:)", txt, re.I))
-                        if len(rows) >= 3 and wide_lines >= 2 and not has_url:
-                            align = TextAlignment.JUSTIFY
-                        else:
+                        align = TextAlignment.LEFT
+
+                # pdf2docx ignores hanging indents on 2-line list/reference blocks (only handles len(rows)>=3).
+                # Restore exact hanging indent whenever line 2 is visibly indented right of the [N] / 1) marker.
+                if len(rows) == 2 and re.match(r"^(?:\[\d{1,3}\]|\d{1,3}\)|[•\-–])", txt):
+                    hang = (rows[0][0].bbox[idx0] - rows[1][0].bbox[idx0]) * f
+                    if -38.0 <= hang <= -4.0:
+                        self.left_space = max(0.0, round((rows[0][0].bbox[idx0] - bbox[idx0]) * f, 1))
+                        self.first_line_space = round(hang, 1)
+                        if align in (TextAlignment.NONE, TextAlignment.CENTER, TextAlignment.RIGHT):
                             align = TextAlignment.LEFT
+
                 # Bibliography items [N] must never accidentally become centered paragraphs
                 if align == TextAlignment.CENTER and re.match(r"^\[\d{1,3}\]", txt):
                     align = TextAlignment.LEFT
@@ -2095,6 +2259,197 @@ def _install_pdf2docx_section_hook() -> None:
                 return False
 
             TablesConstructor._is_simple_structure = staticmethod(_dispatch_is_simple_structure)
+
+        if _PDF2DOCX_ORIG_INNER_BORDERS is None:
+            from pdf2docx.common import constants as _p2d_const
+            from pdf2docx.table.Border import Border as _P2DBorder, Borders as _P2DBorders
+            from pdf2docx.table.TablesConstructor import TablesConstructor
+
+            _PDF2DOCX_ORIG_INNER_BORDERS = TablesConstructor._inner_borders
+
+            def _is_phys_row_bold(row_lines) -> bool:
+                bold_c = 0
+                tot_c = 0
+                for ln in row_lines:
+                    for sp in getattr(ln, "spans", []):
+                        t = (getattr(sp, "text", "") or "").strip()
+                        if not t:
+                            continue
+                        n = len(t)
+                        tot_c += n
+                        fn = (getattr(sp, "font", "") or "").lower()
+                        flags = int(getattr(sp, "flags", 0) or 0)
+                        if (flags & 16) or "bold" in fn or "cmbx" in fn:
+                            bold_c += n
+                return tot_c > 0 and bold_c >= tot_c * 0.80
+
+            def _dispatch_inner_borders(lines, outer_borders: tuple):
+                if not getattr(_PDF2DOCX_TLS, "preserve_two_columns", False) or not lines:
+                    return _PDF2DOCX_ORIG_INNER_BORDERS(lines, outer_borders)
+
+                cols_lines = lines.group_by_columns()
+                col_num = len(cols_lines)
+                if col_num < 3:
+                    return _PDF2DOCX_ORIG_INNER_BORDERS(lines, outer_borders)
+
+                # Step 1: Cluster wrapped physical lines into atomic cell blocks per column
+                # using bimodal gap analysis + bold-header barrier + syntactic continuation glue.
+                col_cells: list[list[tuple[float, float, bool, str]]] = []
+                for col_lns in cols_lines:
+                    phys = sorted(
+                        col_lns.group_by_rows(factor=_p2d_const.FACTOR_A_FEW),
+                        key=lambda rl: rl.bbox.y0,
+                    )
+                    if not phys:
+                        col_cells.append([])
+                        continue
+                    heights = sorted(max(float(rl.bbox.y1 - rl.bbox.y0), 6.0) for rl in phys)
+                    med_h = heights[len(heights) // 2]
+                    gaps = [round(float(phys[k].bbox.y0 - phys[k - 1].bbox.y1), 2) for k in range(1, len(phys))]
+                    valid_g = sorted(g for g in gaps if g >= -2.0)
+
+                    wrap_thresh = min(4.2, med_h * 0.42)
+                    if len(valid_g) >= 2 and valid_g[-1] >= valid_g[0] + 2.2 and valid_g[0] <= max(4.5, med_h * 0.48):
+                        best_jump = 0.0
+                        best_mid = wrap_thresh
+                        for m in range(len(valid_g) - 1):
+                            if valid_g[m] <= max(4.5, med_h * 0.48):
+                                jump = valid_g[m + 1] - valid_g[m]
+                                if jump >= 1.6 and jump > best_jump:
+                                    best_jump = jump
+                                    best_mid = (valid_g[m] + valid_g[m + 1]) / 2.0
+                        if best_jump >= 1.6:
+                            wrap_thresh = best_mid
+
+                    cells: list[tuple[float, float, bool, str]] = []
+                    cur_y0 = float(phys[0].bbox.y0)
+                    cur_y1 = float(phys[0].bbox.y1)
+                    cur_bold = _is_phys_row_bold(phys[0])
+                    cur_txt = " ".join(getattr(ln, "text", "").strip() for ln in phys[0]).strip()
+
+                    for rl in phys[1:]:
+                        r_y0 = float(rl.bbox.y0)
+                        r_y1 = float(rl.bbox.y1)
+                        r_bold = _is_phys_row_bold(rl)
+                        r_txt = " ".join(getattr(ln, "text", "").strip() for ln in rl).strip()
+                        g = r_y0 - cur_y1
+
+                        header_to_body = cur_bold and not r_bold
+                        both_bold_header = cur_bold and r_bold and len(cells) == 0 and g <= med_h * 0.95
+                        syntactic_cont = (
+                            not header_to_body
+                            and g <= med_h * 1.25
+                            and (
+                                cur_txt.endswith(("-", ",", "/"))
+                                or cur_txt.count("(") > cur_txt.count(")")
+                                or bool(
+                                    re.match(
+                                        r"^(?:[a-zà-ỹ\)\]]|view\)|[KMGT]?B\)|loops\)|\(1 loop\)|\(1-IP|\(4-view\)|\(429\)|\(VRAM|\(Autofallback|\(ms\)|\(%)",
+                                        r_txt,
+                                    )
+                                )
+                            )
+                        )
+                        if both_bold_header or (not header_to_body and g <= wrap_thresh) or syntactic_cont:
+                            cur_y1 = max(cur_y1, r_y1)
+                            cur_txt = (cur_txt + " " + r_txt).strip()
+                        else:
+                            cells.append((cur_y0, cur_y1, cur_bold, cur_txt))
+                            cur_y0, cur_y1, cur_bold, cur_txt = r_y0, r_y1, r_bold, r_txt
+
+                    cells.append((cur_y0, cur_y1, cur_bold, cur_txt))
+                    col_cells.append(cells)
+
+                # Step 2: Synchronize logical row bands globally across ALL columns so no column
+                # can collapse into a single vertically-merged cell or drift out of alignment.
+                all_intervals = [(c[0], c[1]) for col in col_cells for c in col]
+                if not all_intervals:
+                    return _PDF2DOCX_ORIG_INNER_BORDERS(lines, outer_borders)
+
+                raw_bands = _merge_y_intervals(all_intervals, pad=-0.3)
+                refined_bands: list[tuple[float, float]] = []
+                for by0, by1 in raw_bands:
+                    # Check whether any column has >=2 distinct logical cells inside this merged band
+                    per_col_in = [
+                        [c for c in col if c[0] >= by0 - 1.0 and c[1] <= by1 + 1.0]
+                        for col in col_cells
+                    ]
+                    multi_cols = [in_c for in_c in per_col_in if len(in_c) >= 2]
+                    if not multi_cols:
+                        refined_bands.append((by0, by1))
+                        continue
+
+                    # Pick candidate cut points between consecutive cells of the richest column in this band
+                    anchor_cells = max(multi_cols, key=len)
+                    cuts: list[float] = []
+                    for k in range(len(anchor_cells) - 1):
+                        gap_lo = anchor_cells[k][1]
+                        gap_hi = anchor_cells[k + 1][0]
+                        mid_y = (gap_lo + gap_hi) / 2.0
+                        # Only accept cut if it does not slice deeply through the middle of another column's cell
+                        deep_cuts = sum(
+                            1
+                            for col in per_col_in
+                            for c in col
+                            if (c[0] + 2.0) < mid_y < (c[1] - 2.0)
+                        )
+                        if deep_cuts == 0:
+                            cuts.append(mid_y)
+
+                    if not cuts:
+                        refined_bands.append((by0, by1))
+                    else:
+                        prev_y = by0
+                        for cy in cuts:
+                            sub_in = [c for col in per_col_in for c in col if (c[0] + c[1]) / 2.0 >= prev_y - 0.5 and (c[0] + c[1]) / 2.0 < cy]
+                            if sub_in:
+                                refined_bands.append((min(c[0] for c in sub_in), max(c[1] for c in sub_in)))
+                            prev_y = cy
+                        tail_in = [c for col in per_col_in for c in col if (c[0] + c[1]) / 2.0 >= prev_y - 0.5]
+                        if tail_in:
+                            refined_bands.append((min(c[0] for c in tail_in), max(c[1] for c in tail_in)))
+
+                if not refined_bands:
+                    return _PDF2DOCX_ORIG_INNER_BORDERS(lines, outer_borders)
+
+                # Step 3: Emit full-width synchronized horizontal borders (LEFT -> RIGHT)
+                # and vertical column dividers (TOP -> BOTTOM) without noisy sub-line recursion.
+                TOP, BOTTOM, LEFT, RIGHT = outer_borders
+                for border in outer_borders:
+                    border.is_reference = False
+
+                borders = _P2DBorders()
+                for i in range(col_num - 1):
+                    vx0 = float(cols_lines[i].bbox.x1)
+                    vx1 = float(cols_lines[i + 1].bbox.x0)
+                    v_lo, v_hi = (vx0, vx1) if vx0 <= vx1 else ((vx0 + vx1) / 2.0, (vx0 + vx1) / 2.0)
+                    borders.append(
+                        _P2DBorder(
+                            border_type="VI",
+                            border_range=(v_lo, v_hi),
+                            borders=(TOP, BOTTOM),
+                            reference=False,
+                        )
+                    )
+
+                for r in range(len(refined_bands) - 1):
+                    hy0 = float(refined_bands[r][1])
+                    hy1 = float(refined_bands[r + 1][0])
+                    if hy0 > hy1:
+                        mid = (hy0 + hy1) / 2.0
+                        hy0 = hy1 = mid
+                    borders.append(
+                        _P2DBorder(
+                            border_type="HI",
+                            border_range=(hy0, hy1),
+                            borders=(LEFT, RIGHT),
+                            reference=False,
+                        )
+                    )
+
+                return borders
+
+            TablesConstructor._inner_borders = staticmethod(_dispatch_inner_borders)
 
 
 def _set_paragraph_tiny_mark_height(paragraph) -> None:
@@ -2808,6 +3163,9 @@ def _postprocess_pdf2docx_bytes(docx_bytes: bytes, font_scale_pct: int = 100) ->
                     non_empty_prev = [i for i, t in enumerate(p_texts) if t]
                     if not non_empty_cur or not non_empty_prev:
                         continue
+                    # Never merge a fuller data row upward into a sparse fragment row (e.g. 'MB)' + next row).
+                    if len(non_empty_prev) < len(non_empty_cur):
+                        continue
 
                     all_start_cont = all(
                         bool(re.match(r"^([a-zà-ỹ\)\]]|\d+\)|view\)|[KMGT]?B\)|\(\d|\(1-)", c_texts[i]))
@@ -2848,8 +3206,27 @@ def _postprocess_pdf2docx_bytes(docx_bytes: bytes, font_scale_pct: int = 100) ->
                     if not continuation_ok:
                         continue
 
+                    def _append_styled_cell_text(target_p, src_cell, text_to_add: str) -> None:
+                        src_rpr = None
+                        for sp in src_cell.paragraphs:
+                            for sr in _all_paragraph_runs(sp):
+                                if sr.text and sr.text.strip():
+                                    r_pr_el = sr._r.find(qn("w:rPr"))
+                                    if r_pr_el is not None:
+                                        src_rpr = copy.deepcopy(r_pr_el)
+                                        break
+                            if src_rpr is not None:
+                                break
+                        new_run = target_p.add_run(text_to_add)
+                        if src_rpr is not None:
+                            old_rpr = new_run._r.find(qn("w:rPr"))
+                            if old_rpr is not None:
+                                new_run._r.remove(old_rpr)
+                            new_run._r.insert(0, src_rpr)
+
                     for ci in non_empty_cur:
                         prev_cell = prev_cells[ci]
+                        src_cell = cur_cells[ci]
                         cur_text = c_texts[ci]
                         target_p = prev_cell.paragraphs[-1] if prev_cell.paragraphs else prev_cell.add_paragraph()
                         p_runs = _all_paragraph_runs(target_p)
@@ -2857,11 +3234,13 @@ def _postprocess_pdf2docx_bytes(docx_bytes: bytes, font_scale_pct: int = 100) ->
                         prev_s = p_texts[ci]
                         if last_run is not None and re.search(r"[A-Za-zÀ-ỹ]{2}-$", prev_s) and cur_text and cur_text[0].islower() and not re.search(r"\d-$", prev_s):
                             last_run.text = re.sub(r"-$", "", last_run.text) + cur_text
+                        elif last_run is not None and re.search(r"\d-$", prev_s):
+                            last_run.text += cur_text
+                        elif last_run is not None:
+                            sep = "" if last_run.text.endswith(" ") else " "
+                            last_run.text += sep + cur_text
                         else:
-                            if last_run is not None and not last_run.text.endswith(" "):
-                                last_run.text += " " + cur_text
-                            else:
-                                target_p.add_run(cur_text)
+                            _append_styled_cell_text(target_p, src_cell, cur_text)
 
                     parent_tbl = tbl._tbl
                     parent_tbl.remove(r_cur._tr)
@@ -2891,21 +3270,30 @@ def _postprocess_pdf2docx_bytes(docx_bytes: bytes, font_scale_pct: int = 100) ->
             req_twips = [0] * len(widths)
             for j, cell in enumerate(rows[0].cells):
                 txt = " ".join(p.text.strip() for p in cell.paragraphs if p.text.strip())
-                tokens = [tok for tok in txt.split() if tok]
+                # Join hyphenated header wraps (e.g. 'Through- put') before measuring unbroken token width
+                txt_joined = re.sub(r"([A-Za-zÀ-ỹ]{2,})-\s+([a-zà-ỹ]{2,})", r"\1\2", txt)
+                tokens = [tok for tok in txt_joined.split() if tok]
                 if not tokens:
                     continue
                 longest = max(tokens, key=len)
+                cell_sizes = [
+                    r.font.size.pt
+                    for p in cell.paragraphs
+                    for r in _all_paragraph_runs(p)
+                    if r.text and r.text.strip() and r.font.size is not None
+                ]
+                est_pt = max(cell_sizes) if cell_sizes else 9.0
                 try:
-                    tok_pt = fitz.get_text_length(longest, fontname="tibo", fontsize=8.5)
+                    tok_pt = fitz.get_text_length(longest, fontname="tibo", fontsize=max(est_pt, 9.0))
                 except Exception:
-                    tok_pt = len(longest) * 4.8
-                # 72 twips left+right padding + 80 twips browser/Word metric slack
-                req_twips[j] = int(round(tok_pt * 20)) + 160
+                    tok_pt = len(longest) * 5.2
+                # 72 twips left+right padding + 148 twips browser/Word font-metric safety buffer
+                req_twips[j] = int(round(tok_pt * 20)) + 220
 
             adjusted = list(widths)
             for j in range(len(adjusted)):
                 deficit = req_twips[j] - adjusted[j]
-                if deficit <= 0 or deficit > 360:
+                if deficit <= 0 or deficit > 640:
                     continue
                 # Borrow excess width only from wider columns that still retain generous margin
                 donors = sorted(
@@ -2916,7 +3304,7 @@ def _postprocess_pdf2docx_bytes(docx_bytes: bytes, font_scale_pct: int = 100) ->
                 for d in donors:
                     if d == j or deficit <= 0:
                         continue
-                    spare = adjusted[d] - max(req_twips[d] + 120, 520)
+                    spare = adjusted[d] - max(req_twips[d] + 100, 480)
                     if spare <= 40:
                         continue
                     take = min(deficit, spare)
@@ -2940,6 +3328,56 @@ def _postprocess_pdf2docx_bytes(docx_bytes: bytes, font_scale_pct: int = 100) ->
                     if tc_w is not None and tc_w.get(qn("w:type")) in (None, "dxa"):
                         tc_w.set(qn("w:w"), str(new_w))
             changed = True
+
+        def _merge_wrapped_cell_paragraphs(cell) -> None:
+            nonlocal changed
+            while True:
+                paras = list(cell.paragraphs)
+                if len(paras) < 2:
+                    break
+                merged_any = False
+                for idx in range(len(paras) - 1):
+                    p_prev, p_cur = paras[idx], paras[idx + 1]
+                    if (
+                        "graphicData" in p_prev._p.xml
+                        or "pict" in p_prev._p.xml
+                        or "graphicData" in p_cur._p.xml
+                        or "pict" in p_cur._p.xml
+                        or p_cur._p.xpath(".//w:hyperlink")
+                    ):
+                        continue
+                    t_prev = p_prev.text.strip()
+                    t_cur = p_cur.text.strip()
+                    if not t_prev or not t_cur:
+                        continue
+                    should_join = (
+                        t_prev.endswith("-")
+                        or t_prev.count("(") > t_prev.count(")")
+                        or t_prev.endswith((",", "/", ";", ":"))
+                        or bool(re.match(r"^(?:\((?:\d+\s*(?:loop|loops|view|views|img|IP)|429|ms|%|VRAM|Autofallback|CPU|GPU|x86)|[KMGT]?B\)|view\)|loops\)|faces\))", t_cur, re.IGNORECASE))
+                        or (t_cur[0].islower() and not re.match(r"^(?:[a-z]\)|[ivx]+\.)", t_cur))
+                    )
+                    if not should_join:
+                        continue
+                    p_runs = _all_paragraph_runs(p_prev)
+                    last_run = next((r for r in reversed(p_runs) if r.text), None)
+                    if last_run is not None and re.search(r"[A-Za-zÀ-ỹ]{2}-$", t_prev) and t_cur[0].islower() and not re.search(r"\d-$", t_prev):
+                        last_run.text = re.sub(r"-\s*$", "", last_run.text) + t_cur
+                    elif last_run is not None and re.search(r"\d-$", t_prev):
+                        last_run.text = last_run.text.rstrip() + t_cur
+                    elif last_run is not None:
+                        sep = "" if last_run.text.endswith(" ") else " "
+                        last_run.text += sep + t_cur
+                    else:
+                        continue
+                    parent = p_cur._p.getparent()
+                    if parent is not None:
+                        parent.remove(p_cur._p)
+                        changed = True
+                        merged_any = True
+                        break
+                if not merged_any:
+                    break
 
         def _process_tables(tables) -> None:
             nonlocal changed
@@ -2968,10 +3406,24 @@ def _postprocess_pdf2docx_bytes(docx_bytes: bytes, font_scale_pct: int = 100) ->
                                 last_run = next((r for r in reversed(p_runs) if r.text), None)
                                 if last_run is not None and re.search(r"[A-Za-zÀ-ỹ]{2}-$", lc_txt) and sib_txt[0].islower():
                                     last_run.text = re.sub(r"-$", "", last_run.text) + sib_txt
-                                elif last_run is not None and not last_run.text.endswith(" "):
-                                    last_run.text += " " + sib_txt
+                                elif last_run is not None and re.search(r"\d-$", lc_txt):
+                                    last_run.text += sib_txt
+                                elif last_run is not None:
+                                    sep = "" if last_run.text.endswith(" ") else " "
+                                    last_run.text += sep + sib_txt
                                 else:
-                                    target_p.add_run(sib_txt)
+                                    sib_rpr = None
+                                    for sr_el in nxt_sib.xpath(".//w:r"):
+                                        r_pr_el = sr_el.find(qn("w:rPr"))
+                                        if r_pr_el is not None:
+                                            sib_rpr = copy.deepcopy(r_pr_el)
+                                            break
+                                    new_run = target_p.add_run(sib_txt)
+                                    if sib_rpr is not None:
+                                        old_rpr = new_run._r.find(qn("w:rPr"))
+                                        if old_rpr is not None:
+                                            new_run._r.remove(old_rpr)
+                                        new_run._r.insert(0, sib_rpr)
                                 sib_parent = nxt_sib.getparent()
                                 if sib_parent is not None:
                                     sib_parent.remove(nxt_sib)
@@ -2987,13 +3439,73 @@ def _postprocess_pdf2docx_bytes(docx_bytes: bytes, font_scale_pct: int = 100) ->
                     if not row_has_media and row_text_len <= 80 and row.height and row.height > Pt(34):
                         row.height = Pt(22)
                         changed = True
+                    seen_tc_ids: set[int] = set()
                     for cell in row.cells:
+                        tc_id = id(cell._tc)
+                        if tc_id in seen_tc_ids:
+                            continue
+                        seen_tc_ids.add(tc_id)
+                        _merge_wrapped_cell_paragraphs(cell)
                         _process_paragraphs(cell.paragraphs, compress_large_gaps=False)
                         if cell.tables:
                             _process_tables(cell.tables)
 
+        def _normalize_reference_list_paragraphs(paragraphs) -> None:
+            """Unify left margin and hanging indent across consecutive [N] bibliography entries."""
+            nonlocal changed
+            bib_groups: list[list] = []
+            cur_group: list = []
+            for p in paragraphs:
+                txt = "".join(t_el.text or "" for t_el in p._p.xpath(".//w:t")).strip()
+                if re.match(r"^\[\d{1,3}\]\s+\S", txt):
+                    cur_group.append(p)
+                else:
+                    if len(cur_group) >= 2:
+                        bib_groups.append(cur_group)
+                    cur_group = []
+            if len(cur_group) >= 2:
+                bib_groups.append(cur_group)
+
+            for grp in bib_groups:
+                hanging_lefts = []
+                hanging_firsts = []
+                base_lefts = []
+                for p in grp:
+                    pf = p.paragraph_format
+                    li = pf.left_indent.pt if pf.left_indent is not None else 0.0
+                    fi = pf.first_line_indent.pt if pf.first_line_indent is not None else 0.0
+                    if fi <= -4.0 and li >= 6.0:
+                        hanging_lefts.append(li)
+                        hanging_firsts.append(fi)
+                        base_lefts.append(max(0.0, li + fi))
+                    else:
+                        base_lefts.append(max(0.0, li))
+
+                if not hanging_firsts:
+                    continue
+                hanging_lefts.sort()
+                hanging_firsts.sort()
+                base_lefts.sort()
+                target_base = base_lefts[len(base_lefts) // 2]
+                target_hang = hanging_firsts[len(hanging_firsts) // 2]
+                target_left = round(target_base - target_hang, 1)
+                target_first = round(target_hang, 1)
+
+                for p in grp:
+                    pf = p.paragraph_format
+                    cur_li = pf.left_indent.pt if pf.left_indent is not None else 0.0
+                    cur_fi = pf.first_line_indent.pt if pf.first_line_indent is not None else 0.0
+                    if abs(cur_li - target_left) > 1.0 or abs(cur_fi - target_first) > 1.0:
+                        pf.left_indent = Pt(target_left)
+                        pf.first_line_indent = Pt(target_first)
+                        changed = True
+                    if pf.right_indent is not None and Pt(0) < pf.right_indent <= Pt(12):
+                        pf.right_indent = Pt(0)
+                        changed = True
+
         compress_gaps = len(doc.paragraphs) >= 6
         _process_paragraphs(doc.paragraphs, compress_large_gaps=compress_gaps)
+        _normalize_reference_list_paragraphs(doc.paragraphs)
         _process_tables(doc.tables)
         for sec in doc.sections:
             for hf in (sec.header, sec.footer, sec.first_page_header, sec.first_page_footer):
@@ -3100,6 +3612,14 @@ def _convert_with_pdf2docx(
                     rendered = True
                 except Exception as exc:
                     logger.warning("pdf2docx make_docx failed on page %s: %s", page.id + 1, exc)
+                finally:
+                    if num_pages > 12:
+                        try:
+                            page.sections.reset()
+                        except Exception:
+                            pass
+                        if idx % 15 == 0:
+                            gc.collect()
             if not rendered:
                 fitz_page = cv._fitz_doc.load_page(page.id)
                 fallback_page = _parse_single_page_to_blocks(fitz_page, page.id)

@@ -103,12 +103,13 @@ async def build_info():
     return {
         "status": "ok",
         "service": "Fly FILE API",
-        "version": "v2.6.2",
+        "version": "v2.7.0",
         "deployment": "production",
         "max_file_size_mb": MAX_FREE_FILE_SIZE_MB,
         "features": [
             "queued-sse-conversion",
             "multi-page-pdf-to-word",
+            "row-anchor-table-reconstruction",
             "offline-ocr-vie-eng",
             "libreoffice-word-to-pdf",
             "direct-xml-word-fallback",
