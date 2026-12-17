@@ -4,8 +4,9 @@ import {
   UploadCloud, ChevronDown,
   FolderArchive, Minimize2, Scissors, FileText, FileCheck2,
   FileImage, Image, RefreshCw, Languages,
-  Zap, ShieldCheck, Sparkles
+  Zap, ShieldCheck, Sparkles, AlertCircle
 } from 'lucide-react';
+import { FREE_SIZE_LIMIT_HINT, validateUploadFiles } from '../config/limits';
 
 const MergeWorkspace = lazy(() => import('../components/MergeWorkspace'));
 const PdfToWordWorkspace = lazy(() => import('../components/PdfToWordWorkspace'));
@@ -25,7 +26,13 @@ const ToolLoading = () => (
 const ToolPage = () => {
   const { toolId } = useParams();
   const [isDragActive, setIsDragActive] = useState(false);
-  const [files, setFiles] = useState([]);
+  const [selection, setSelection] = useState({ toolId, files: [], sizeError: '' });
+
+  const files = selection.toolId === toolId ? selection.files : [];
+  const sizeError = selection.toolId === toolId ? selection.sizeError : '';
+
+  const setFiles = (nextFiles) => setSelection({ toolId, files: nextFiles, sizeError: '' });
+  const setSizeError = (msg) => setSelection({ toolId, files: [], sizeError: msg });
 
   const toolConfig = {
     'merge': {
@@ -131,6 +138,8 @@ const ToolPage = () => {
     hint: 'Kéo thả file của bạn vào đây',
   };
 
+  const isMultiple = Boolean(config.multiple);
+
   // Global drag listener for initial state
   useEffect(() => {
     if (files.length > 0) return; // Managed by workspace if files exist
@@ -151,7 +160,13 @@ const ToolPage = () => {
       e.preventDefault();
       setIsDragActive(false);
       if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-        setFiles(Array.from(e.dataTransfer.files));
+        const list = Array.from(e.dataTransfer.files);
+        const err = validateUploadFiles(list, { checkTotal: isMultiple });
+        if (err) {
+          setSelection({ toolId, files: [], sizeError: err });
+          return;
+        }
+        setSelection({ toolId, files: list, sizeError: '' });
       }
     };
 
@@ -164,11 +179,19 @@ const ToolPage = () => {
       window.removeEventListener('dragleave', handleDragLeave);
       window.removeEventListener('drop', handleDrop);
     };
-  }, [files.length]);
+  }, [files.length, isMultiple, toolId]);
 
   const onFileChange = (e) => {
     if (e.target.files && e.target.files.length > 0) {
-      setFiles(Array.from(e.target.files));
+      const list = Array.from(e.target.files);
+      const err = validateUploadFiles(list, { checkTotal: Boolean(config.multiple) });
+      if (err) {
+        setSizeError(err);
+        e.target.value = '';
+        return;
+      }
+      setSizeError('');
+      setFiles(list);
     }
   };
 
@@ -217,7 +240,29 @@ const ToolPage = () => {
                 style={{ display: 'none' }}
                 onChange={onFileChange}
               />
-              <div className="dropzone-hint">{config.hint}</div>
+              <div className="dropzone-hint">{config.hint} · {FREE_SIZE_LIMIT_HINT}</div>
+              {sizeError && (
+                <div
+                  role="alert"
+                  onClick={(e) => e.stopPropagation()}
+                  style={{
+                    marginTop: 12,
+                    padding: '10px 14px',
+                    borderRadius: 10,
+                    background: 'rgba(239, 68, 68, 0.14)',
+                    border: '1px solid rgba(248, 113, 113, 0.45)',
+                    color: '#fecaca',
+                    fontSize: 13,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    maxWidth: 520,
+                  }}
+                >
+                  <AlertCircle size={16} style={{ flexShrink: 0, color: '#f87171' }} />
+                  <span>{sizeError}</span>
+                </div>
+              )}
               <div className="dropzone-formats">
                 <span className="dropzone-formats-label">Định dạng hỗ trợ:</span>
                 {config.formats.map((f) => (

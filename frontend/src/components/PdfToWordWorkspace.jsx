@@ -5,6 +5,7 @@ import {
   AlertCircle, UploadCloud, CheckCircle2, Eye,
 } from 'lucide-react';
 import { formatErrorMessage } from '../config/api';
+import { FREE_SIZE_LIMIT_HINT, validateUploadFiles } from '../config/limits';
 import { runQueuedConversionJob } from '../utils/conversionJob';
 import ProcessingModal from './ProcessingModal';
 
@@ -225,6 +226,13 @@ const PdfToWordWorkspace = () => {
   // ── convert ─────────────────────────────────────────────────────────────────
   const convert = async (f) => {
     if (!f || !isPdf(f)) return;
+    const sizeErr = validateUploadFiles(f);
+    if (sizeErr) {
+      setFile(f);
+      setErrorMsg(sizeErr);
+      setStatus('error');
+      return;
+    }
     abortControllerRef.current?.abort();
     const controller = new AbortController();
     abortControllerRef.current = controller;
@@ -313,7 +321,7 @@ const PdfToWordWorkspace = () => {
       <button className="dropzone-btn" onClick={(e) => { e.stopPropagation(); inputRef.current?.click(); }}>
         Chọn file PDF
       </button>
-      <div className="dropzone-hint">hoặc kéo thả file PDF vào đây</div>
+      <div className="dropzone-hint">hoặc kéo thả file PDF vào đây · {FREE_SIZE_LIMIT_HINT}</div>
       <div className="dropzone-formats">
         Định dạng hỗ trợ:&nbsp;
         <span className="format-badge ml-1" style={{ background: '#fee2e2', color: '#ef4444' }}>PDF</span>

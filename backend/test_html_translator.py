@@ -35,7 +35,37 @@ class HtmlTranslatorConfigurationTests(unittest.TestCase):
 
     def test_current_models_are_the_default(self):
         with patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(get_gemini_models(), DEFAULT_GEMINI_MODELS)
+            self.assertEqual(get_gemini_models(), ("gemini-3.8-flash",))
+            self.assertEqual(DEFAULT_GEMINI_MODELS, ("gemini-3.8-flash",))
+
+    def test_models_below_3_8_upgrade_to_gemini_3_8_flash(self):
+        with patch.dict(
+            os.environ,
+            {"GEMINI_MODELS": "gemini-2.0-flash, gemini-2.5-pro, gemini-3.8-flash"},
+            clear=True,
+        ):
+            self.assertEqual(get_gemini_models(), ("gemini-3.8-flash",))
+
+    def test_call_gemini_uses_thinking_level_low_for_3_8(self):
+        from types import SimpleNamespace
+        from services.translation import html_translator as ht
+
+        captured = {}
+
+        class _FakeModels:
+            def generate_content(self, model, contents, config):
+                captured["model"] = model
+                captured["config"] = config
+                return SimpleNamespace(text="<div>ok</div>")
+
+        class _FakeClient:
+            def __init__(self, **kwargs):
+                self.models = _FakeModels()
+
+        with patch("google.genai.Client", _FakeClient):
+            res = ht._call_gemini("gemini-3.8-flash", "k", "hello", retries=1)
+        self.assertEqual(res, "<div>ok</div>")
+        self.assertEqual(str(captured["config"].thinking_config.thinking_level).split(".")[-1].upper(), "LOW")
 
     def test_sanitizer_removes_text_effects_but_preserves_font_formatting(self):
         html = (

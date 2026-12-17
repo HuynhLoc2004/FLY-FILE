@@ -132,6 +132,40 @@ class ConversionQueueSseTests(unittest.TestCase):
         missing_res = self.client.get("/api/jobs/nonexistent-job-id")
         self.assertEqual(missing_res.status_code, 404)
 
+    def test_build_info_exposes_max_file_size_limit_and_413_rejects_oversized_upload(self):
+        import main as app_main
+
+        info_res = self.client.get("/api/build-info")
+        self.assertEqual(info_res.status_code, 200)
+        self.assertEqual(info_res.json().get("max_file_size_mb"), app_main.MAX_FREE_FILE_SIZE_MB)
+        self.assertEqual(app_main.MAX_FREE_FILE_SIZE_MB, 20)
+
+        oversized_pdf = b"%PDF-1.4\n" + (b"0" * 2048)
+        with __import__("unittest.mock").mock.patch.object(app_main, "MAX_FREE_FILE_SIZE_BYTES", 512):
+            res_pdf = self.client.post(
+                "/api/pdf-to-word/jobs",
+                files={"file": ("too_big.pdf", oversized_pdf, "application/pdf")},
+            )
+            self.assertEqual(res_pdf.status_code, 413)
+
+            res_word = self.client.post(
+                "/api/word-to-pdf/jobs",
+                files={
+                    "file": (
+                        "too_big.docx",
+                        oversized_pdf,
+                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    )
+                },
+            )
+            self.assertEqual(res_word.status_code, 413)
+
+            res_compress = self.client.post(
+                "/api/compress",
+                files={"file": ("too_big.pdf", oversized_pdf, "application/pdf")},
+            )
+            self.assertEqual(res_compress.status_code, 413)
+
 
 if __name__ == "__main__":
     unittest.main()

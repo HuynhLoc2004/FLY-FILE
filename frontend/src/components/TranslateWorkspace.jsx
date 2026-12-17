@@ -6,6 +6,7 @@ import {
   ZoomIn, ZoomOut, Tag
 } from 'lucide-react';
 import { API_URL } from '../config/api';
+import { FREE_SIZE_LIMIT_HINT, validateUploadFiles } from '../config/limits';
 
 pdfjs.GlobalWorkerOptions.workerSrc = new URL(
   'pdfjs-dist/build/pdf.worker.min.mjs',
@@ -44,7 +45,7 @@ const Dropzone = ({ onFiles }) => {
       <button className="btn btn-primary translate-upload-btn">
         <Upload size={16} /> Chọn file PDF
       </button>
-      <p className="translate-dropzone-hint">hoặc kéo thả file vào đây · Không giới hạn kích thước</p>
+      <p className="translate-dropzone-hint">hoặc kéo thả file vào đây · {FREE_SIZE_LIMIT_HINT}</p>
     </div>
   );
 };
@@ -303,6 +304,13 @@ const TranslateWorkspace = () => {
   };
 
   const handleFile = async (f) => {
+    const sizeErr = validateUploadFiles(f);
+    if (sizeErr) {
+      setFile(null);
+      setErrorMsg(sizeErr);
+      setStatus('error');
+      return;
+    }
     setFile(f);
     setObjectUrl(URL.createObjectURL(f));
     setResult(null);

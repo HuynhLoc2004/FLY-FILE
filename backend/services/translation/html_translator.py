@@ -14,8 +14,9 @@ _provider_rate_lock = threading.Lock()
 _last_provider_request_at = 0.0
 
 DEFAULT_GEMINI_MODELS = (
-    "gemini-2.0-flash",
+    "gemini-3.8-flash",
 )
+_MIN_GEMINI_MODEL_VERSION = (3, 8)
 
 
 class TranslationConfigurationError(RuntimeError):
@@ -37,18 +38,30 @@ def get_gemini_api_key(api_key: str | None = None) -> str:
     return key
 
 
+def _parse_gemini_version(model_name: str) -> tuple[int, int] | None:
+    match = re.match(r"^(?:models/)?gemini-(\d+)(?:\.(\d+))?", model_name.strip().lower())
+    if not match:
+        return None
+    return (int(match.group(1)), int(match.group(2) or 0))
+
+
+def _normalize_gemini_model_name(model_name: str) -> str:
+    cleaned = model_name.strip()
+    version = _parse_gemini_version(cleaned)
+    if version is not None and version < _MIN_GEMINI_MODEL_VERSION:
+        return DEFAULT_GEMINI_MODELS[0]
+    return cleaned
+
+
 def get_gemini_models() -> tuple[str, ...]:
     configured = os.environ.get("GEMINI_MODELS", "")
     models = tuple(model.strip() for model in configured.split(",") if model.strip())
     models = models or DEFAULT_GEMINI_MODELS
-    # Sanitize invalid or discontinued model names (e.g. gemini-2.5-flash returns 404)
-    sanitized = tuple(
-        "gemini-2.0-flash" if m in ("gemini-2.5-flash", "gemini-2.5-pro") else m
-        for m in models
-    )
+    # Gemini API dropped support for pre-3.8 models (2.0/2.5/early-3.x); upgrade automatically.
+    sanitized = tuple(dict.fromkeys(_normalize_gemini_model_name(m) for m in models))
     # Flash is substantially faster and more reliable for deterministic
     # translation. Keep it first even if an older deployment configured Pro.
-    return tuple(sorted(sanitized, key=lambda model: model != "gemini-2.0-flash"))
+    return tuple(sorted(sanitized, key=lambda model: model != DEFAULT_GEMINI_MODELS[0]))
 
 VISION_PROMPT = """\
 You are a Vietnamese-to-English legal document translator for consular purposes.
@@ -180,10 +193,16 @@ def _call_gemini(model: str, api_key: str, prompt_text: str, retries: int = 5,
     else:
         contents = [types.Part.from_text(text=prompt_text)]
 
+    gemini_ver = _parse_gemini_version(model)
+    thinking_cfg = (
+        types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW)
+        if (gemini_ver is None or gemini_ver >= _MIN_GEMINI_MODEL_VERSION)
+        else types.ThinkingConfig(thinking_budget=0)
+    )
     config = types.GenerateContentConfig(
         temperature=0.05,
         max_output_tokens=16384,
-        thinking_config=types.ThinkingConfig(thinking_budget=0),
+        thinking_config=thinking_cfg,
     )
     last_err = None
     for attempt in range(retries):

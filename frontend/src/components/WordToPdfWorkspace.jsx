@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect } from 'react';
 import { Upload, Download, RefreshCw, FileOutput, AlertCircle, Eye, FileWarning } from 'lucide-react';
 import { formatErrorMessage } from '../config/api';
+import { validateUploadFiles } from '../config/limits';
 import { runQueuedConversionJob } from '../utils/conversionJob';
 import ProcessingModal from './ProcessingModal';
 
@@ -30,6 +31,14 @@ const WordToPdfWorkspace = ({ initialFiles, onCancel }) => {
   };
 
   const handleFile = (f) => {
+    const sizeErr = validateUploadFiles(f);
+    if (sizeErr) {
+      setFile(f);
+      setError(sizeErr);
+      setStatus('error');
+      hasStarted.current = true;
+      return;
+    }
     setFile(f);
     setStatus('idle');
     setError('');
@@ -40,6 +49,12 @@ const WordToPdfWorkspace = ({ initialFiles, onCancel }) => {
 
   const convert = async () => {
     if (!file || !isWord) return;
+    const sizeErr = validateUploadFiles(file);
+    if (sizeErr) {
+      setError(sizeErr);
+      setStatus('error');
+      return;
+    }
     abortControllerRef.current?.abort();
     const controller = new AbortController();
     abortControllerRef.current = controller;

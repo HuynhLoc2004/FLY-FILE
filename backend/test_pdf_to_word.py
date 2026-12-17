@@ -365,6 +365,98 @@ class PdfToWordContentTests(unittest.TestCase):
         self.assertEqual(doc_xml.count("<w:tbl>"), 0)
         self.assertEqual(doc_xml.count("<w:tab"), 0)
 
+    def test_two_column_glued_markers_refs_tables_and_urls_stay_clean(self):
+        doc = fitz.open()
+        p1 = doc.new_page(width=595, height=842)
+        p1.insert_textbox(
+            fitz.Rect(42, 60, 286, 180),
+            "1)Room Scanning Video Ingestion: Curators capture a continu-\nous panning video using a standard smartphone.",
+            fontsize=9.5,
+            fontname="tiro",
+        )
+        p1.insert_textbox(
+            fitz.Rect(42, 185, 286, 260),
+            "achieves 360 loop closure at angle 15 with 188 RANSAC inliers\nand -35.7 px drift.",
+            fontsize=9.5,
+            fontname="tiro",
+        )
+        p1.insert_textbox(fitz.Rect(310, 68, 375, 85), "Modality", fontsize=8.5, fontname="helv")
+        p1.insert_textbox(fitz.Rect(380, 68, 455, 85), "Input / Frames", fontsize=8.5, fontname="helv")
+        p1.insert_textbox(fitz.Rect(460, 68, 550, 85), "Output Size", fontsize=8.5, fontname="helv")
+        p1.insert_textbox(fitz.Rect(310, 92, 375, 110), "Local Photo", fontsize=8.5, fontname="tiro")
+        p1.insert_textbox(fitz.Rect(380, 92, 455, 110), "17 -> 12 sharp", fontsize=8.5, fontname="tiro")
+        p1.insert_textbox(fitz.Rect(460, 92, 550, 125), "2560 x 1280 (0.78\nMB)", fontsize=8.5, fontname="tiro")
+        p1.insert_textbox(fitz.Rect(310, 185, 550, 220), "digitizing operations.\nHybrid dual-engine.", fontsize=9.5, fontname="tiro")
+        p1.insert_textbox(
+            fitz.Rect(42, 300, 286, 365),
+            '[8]Khronos Group, OpenGL Specs, 2024.\n[14]MongoDB Inc., "MongoDB," Available at: https://www.mongodb.com/docs/atlas/\noverview/ (accessed 2026).',
+            fontsize=8.5,
+            fontname="tiro",
+        )
+        p1.insert_link({"kind": fitz.LINK_URI, "from": fitz.Rect(140, 325, 280, 345), "uri": "https://www.mongodb.com/docs/atlas/overview/"})
+        p1.insert_textbox(fitz.Rect(310, 300, 390, 325), "Evaluation Metric", fontsize=8.5, fontname="helv")
+        p1.insert_textbox(fitz.Rect(395, 300, 475, 325), "Local CPU", fontsize=8.5, fontname="helv")
+        p1.insert_textbox(fitz.Rect(480, 300, 555, 325), "Cloud AI", fontsize=8.5, fontname="helv")
+        p1.insert_textbox(fitz.Rect(310, 328, 390, 365), "Hardware Re-\nsource", fontsize=8.5, fontname="tiro")
+        p1.insert_textbox(fitz.Rect(395, 328, 475, 365), "Standard CPU,\n2GB RAM", fontsize=8.5, fontname="tiro")
+        p1.insert_textbox(fitz.Rect(480, 328, 555, 365), "NVIDIA A100\nGPU", fontsize=8.5, fontname="tiro")
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        docx_bytes = convert_pdf_bytes_to_docx_bytes(pdf_bytes)
+        wdoc = Document(io.BytesIO(docx_bytes))
+        para_texts = [p.text for p in wdoc.paragraphs if p.text.strip()]
+        joined = "\n".join(para_texts)
+
+        self.assertIn("1) Room Scanning Video Ingestion", joined)
+        self.assertIn("continuous panning", joined)
+        self.assertIn("[8] Khronos Group", joined)
+        self.assertIn("https://www.mongodb.com/docs/atlas/overview/", joined)
+        self.assertNotIn("MB)", para_texts)
+        self.assertFalse(any("inliers" in t and "digitizing operations" in t for t in para_texts))
+
+        links = [r.target_ref for r in wdoc.part.rels.values() if "hyperlink" in r.reltype]
+        self.assertIn("https://www.mongodb.com/docs/atlas/overview/", links)
+
+        self.assertGreaterEqual(len(wdoc.tables), 3)
+        self.assertEqual(wdoc.tables[0].rows[1].cells[2].text.strip(), "2560 x 1280 (0.78 MB)")
+        self.assertEqual(len(wdoc.tables[2].rows), 1)
+        self.assertEqual(wdoc.tables[2].rows[0].cells[0].text.strip(), "Hardware Resource")
+
+    def test_multipage_25_page_document_preserves_columns_and_links(self):
+        doc25 = fitz.open()
+        for i in range(25):
+            pg = doc25.new_page(width=595, height=842)
+            pg.insert_textbox(fitz.Rect(42, 45, 553, 85), f"Section {i + 1}: Multi-Page Architecture Evaluation", fontsize=14, fontname="helv")
+            pg.insert_textbox(
+                fitz.Rect(42, 100, 286, 760),
+                f"Page {i + 1} Left Column.\nA.Local Check for column {i + 1}.\n1)First Item with continu-\nous streaming and https://example.org/page-{i + 1} reference.\n"
+                + ("Column alignment stays locked across pages. " * 10),
+                fontsize=9.5,
+                fontname="tiro",
+            )
+            pg.insert_textbox(
+                fitz.Rect(310, 100, 553, 760),
+                f'Page {i + 1} Right Column. [14]Author et al., "Study {i + 1}," 2026.\n'
+                + ("Metrics remain properly aligned in right column. " * 10),
+                fontsize=9.5,
+                fontname="tiro",
+            )
+            pg.insert_link({"kind": fitz.LINK_URI, "from": fitz.Rect(42, 130, 260, 155), "uri": f"https://example.org/page-{i + 1}"})
+        pdf_bytes = doc25.tobytes()
+        doc25.close()
+
+        docx_bytes = convert_pdf_bytes_to_docx_bytes(pdf_bytes)
+        wdoc = Document(io.BytesIO(docx_bytes))
+        joined = "\n".join(p.text for p in wdoc.paragraphs if p.text.strip())
+        links = [r.target_ref for r in wdoc.part.rels.values() if "hyperlink" in r.reltype]
+
+        self.assertIn("Section 1:", joined)
+        self.assertIn("Section 25:", joined)
+        self.assertEqual(len(links), 25)
+        self.assertIn("A. Local Check", joined)
+        self.assertIn("1) First Item", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

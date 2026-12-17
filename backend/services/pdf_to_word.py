@@ -1099,99 +1099,200 @@ _PDF2DOCX_HOOK_LOCK = threading.Lock()
 _PDF2DOCX_ORIG_PARSE_SECTION = None
 _PDF2DOCX_ORIG_ADJUST_LAST_WORD = None
 _PDF2DOCX_ORIG_PARSE_LINE_BREAK = None
+_PDF2DOCX_ORIG_SPANS_RESTORE = None
+_PDF2DOCX_ORIG_TEXTBLOCK_PARSE_ALIGNMENT = None
+_PDF2DOCX_ORIG_TEXTBLOCK_PARSE_HSPACE = None
+_PDF2DOCX_ORIG_LINE_MAKE_DOCX = None
+_PDF2DOCX_ORIG_BLOCKS_CLEAN_UP = None
+_PDF2DOCX_ORIG_JOIN_LINES_VERT = None
+_PDF2DOCX_ORIG_CREATE_SECTION = None
 
 _HYPHEN_WRAP_RE = re.compile(
     r"([A-Za-zÀ-ỹ]{2,})-(?:\u00ad|\s)+(?!(?:and|or|to|for|of|in)\b)([a-zà-ỹ]{2,})"
 )
 
+_MARKER_SPACE_RE = re.compile(
+    r"^(\[\d{1,3}\]|\d{1,3}\))(?=[A-Za-zÀ-ỹ0-9\"\(])"
+)
+_SECTION_DOT_SPACE_RE = re.compile(
+    r"^([A-Z]\.)(?=[A-ZÀ-Ỹ][A-Za-zÀ-ỹ])"
+)
 
-def _find_dominant_two_column_gutter(rows: list, x0_bound: float, x1_bound: float, page_height: float) -> float | None:
-    """Detect a consistent 2-column vertical corridor even when one column holds a table."""
+
+def _is_page_background_shape(el, x0_bound: float, x1_bound: float, page_height: float) -> bool:
+    bbox = getattr(el, "bbox", None)
+    if not bbox:
+        return False
     page_w = max(x1_bound - x0_bound, 1.0)
-    candidates: list[tuple[float, float, float]] = []
+    el_w = max(bbox[2] - bbox[0], 0.0)
+    el_h = max(bbox[3] - bbox[1], 0.0)
+    if el_w >= page_w * 0.88 and el_h >= page_height * 0.72:
+        return True
+    # Ignore perimeter frame strokes touching the raw page edge (causes negative before_space)
+    if el_h <= 4.0 and el_w >= page_w * 0.80 and (bbox[1] <= 2.0 or bbox[3] >= page_height - 2.0):
+        return True
+    if el_w <= 4.0 and el_h >= page_height * 0.70 and (bbox[0] <= 2.0 or bbox[2] >= x1_bound + 40.0):
+        return True
+    return False
 
-    for row in rows:
-        cols = row.group_by_columns()
-        if len(cols) < 2:
+
+def _merge_y_intervals(intervals: list[tuple[float, float]], pad: float = 0.0) -> list[tuple[float, float]]:
+    if not intervals:
+        return []
+    ordered = sorted((min(a, b) - pad, max(a, b) + pad) for a, b in intervals)
+    merged = [ordered[0]]
+    for y0, y1 in ordered[1:]:
+        prev_y0, prev_y1 = merged[-1]
+        if y0 <= prev_y1:
+            merged[-1] = (prev_y0, max(prev_y1, y1))
+        else:
+            merged.append((y0, y1))
+    return merged
+
+
+def _intervals_overlap_length(a: list[tuple[float, float]], b: list[tuple[float, float]]) -> float:
+    i = j = 0
+    total = 0.0
+    while i < len(a) and j < len(b):
+        lo = max(a[i][0], b[j][0])
+        hi = min(a[i][1], b[j][1])
+        if hi > lo:
+            total += hi - lo
+        if a[i][1] < b[j][1]:
+            i += 1
+        else:
+            j += 1
+    return total
+
+
+def _find_dominant_two_column_gutter(
+    elements: list,
+    x0_bound: float,
+    x1_bound: float,
+    page_height: float,
+) -> float | None:
+    """Detect a 2-column vertical corridor by direct Y-projection (immune to staggered row chaining)."""
+    page_w = max(x1_bound - x0_bound, 1.0)
+    active_els = [
+        el
+        for el in elements
+        if getattr(el, "bbox", None)
+        and (el.bbox[2] - el.bbox[0]) > 0.5
+        and not _is_page_background_shape(el, x0_bound, x1_bound, page_height)
+    ]
+    if len(active_els) < 4:
+        return None
+
+    # Gather candidate gutter midpoints around the central corridor (36%..64% of usable width)
+    min_gx = x0_bound + page_w * 0.36
+    max_gx = x0_bound + page_w * 0.64
+    probe_xs: set[float] = set()
+    for step_x in range(int(x0_bound + page_w * 0.42), int(x0_bound + page_w * 0.58) + 1, 4):
+        probe_xs.add(float(step_x))
+    for el in active_els:
+        if min_gx <= el.bbox[2] + 3.0 <= max_gx:
+            probe_xs.add(round(el.bbox[2] + 3.0, 1))
+        if min_gx <= el.bbox[0] - 3.0 <= max_gx:
+            probe_xs.add(round(el.bbox[0] - 3.0, 1))
+    probe_xs.add(round(x0_bound + page_w * 0.5, 1))
+
+    best_score = None
+    best_split = None
+    center_x = x0_bound + page_w * 0.5
+
+    for gx in sorted(probe_xs):
+        left_els = [el for el in active_els if el.bbox[2] <= gx]
+        right_els = [el for el in active_els if el.bbox[0] >= gx]
+        if len(left_els) < 2 or len(right_els) < 2:
             continue
-        best_candidate = None
-        for ci in range(len(cols) - 1):
-            left_box = cols[ci].bbox
-            right_box = cols[ci + 1].bbox
-            gap_width = right_box[0] - left_box[2]
-            gap_mid = (left_box[2] + right_box[0]) / 2.0
-            if not (x0_bound + page_w * 0.36 <= gap_mid <= x0_bound + page_w * 0.64):
-                continue
-            left_els = [el for el in row if (el.bbox[0] + el.bbox[2]) / 2.0 < gap_mid]
-            right_els = [el for el in row if (el.bbox[0] + el.bbox[2]) / 2.0 >= gap_mid]
-            if not left_els or not right_els:
-                continue
-            if any(el.bbox[2] > gap_mid + 3.0 for el in left_els):
-                continue
-            if any(el.bbox[0] < gap_mid - 3.0 for el in right_els):
-                continue
-            left_span = max(el.bbox[2] for el in left_els) - min(el.bbox[0] for el in left_els)
-            right_span = max(el.bbox[2] for el in right_els) - min(el.bbox[0] for el in right_els)
-            if left_span >= page_w * 0.14 and right_span >= page_w * 0.14:
-                # Score by horizontal gap width minus small distance penalty from page center
-                center_dist = abs(gap_mid - (x0_bound + page_w * 0.5))
-                score = gap_width - 0.15 * center_dist
-                if best_candidate is None or score > best_candidate[0]:
-                    best_candidate = (score, round(gap_mid, 1), row.bbox[1], row.bbox[3])
-        if best_candidate is not None:
-            candidates.append(best_candidate[1:])
 
-    if len(candidates) < 2:
-        return None
+        # Measure column horizontal spread on real content (ignore thin vertical border strokes)
+        left_content = [el for el in left_els if (el.bbox[2] - el.bbox[0]) > 4.0]
+        right_content = [el for el in right_els if (el.bbox[2] - el.bbox[0]) > 4.0]
+        if len(left_content) < 2 or len(right_content) < 2:
+            continue
+        left_span_x = max(el.bbox[2] for el in left_content) - min(el.bbox[0] for el in left_content)
+        right_span_x = max(el.bbox[2] for el in right_content) - min(el.bbox[0] for el in right_content)
+        if left_span_x < page_w * 0.16 or right_span_x < page_w * 0.16:
+            continue
 
-    mids = sorted(item[0] for item in candidates)
-    median_x = mids[len(mids) // 2]
-    aligned = [item for item in candidates if abs(item[0] - median_x) <= 24.0]
-    if len(aligned) < 2:
-        return None
-
-    aligned_mids = sorted(item[0] for item in aligned)
-    split_x = aligned_mids[len(aligned_mids) // 2]
-
-    # Measure total vertical span and widths across all non-crossing rows in the 2-column region
-    non_crossing_y0 = None
-    non_crossing_y1 = None
-    left_widths = []
-    right_widths = []
-    for row in rows:
-        crosses = any(
-            el.bbox[0] < split_x - 6.0
-            and el.bbox[2] > split_x + 6.0
-            and (el.bbox[2] - el.bbox[0]) > page_w * 0.25
-            for el in row
+        crossing_els = [
+            el
+            for el in active_els
+            if el.bbox[0] < gx and el.bbox[2] > gx
+        ]
+        # Full-width banners/titles/dividers plus paired horizontal table rules that bracket
+        # a multi-column table across gx belong to 1-col bands, NOT 2-col prose columns.
+        cross_intervals = [
+            (el.bbox[1], el.bbox[3])
+            for el in crossing_els
+            if (el.bbox[2] - el.bbox[0]) > page_w * 0.24
+        ]
+        cross_strokes = sorted(
+            (
+                el
+                for el in crossing_els
+                if (el.bbox[3] - el.bbox[1]) <= 4.0 and (el.bbox[2] - el.bbox[0]) >= page_w * 0.24
+            ),
+            key=lambda st: (st.bbox[1], st.bbox[0]),
         )
-        if crosses:
+        if len(cross_strokes) >= 2:
+            grp_y0, grp_y1 = cross_strokes[0].bbox[1], cross_strokes[0].bbox[3]
+            for st in cross_strokes[1:]:
+                if st.bbox[1] - grp_y1 <= 180.0:
+                    grp_y1 = max(grp_y1, st.bbox[3])
+                else:
+                    if grp_y1 - grp_y0 >= 14.0:
+                        cross_intervals.append((grp_y0, grp_y1))
+                    grp_y0, grp_y1 = st.bbox[1], st.bbox[3]
+            if grp_y1 - grp_y0 >= 14.0:
+                cross_intervals.append((grp_y0, grp_y1))
+
+        cross_y = _merge_y_intervals(cross_intervals, pad=2.0)
+
+        def _non_crossed(items):
+            kept = []
+            for el in items:
+                ym = (el.bbox[1] + el.bbox[3]) / 2.0
+                if not any(cy0 <= ym <= cy1 for cy0, cy1 in cross_y):
+                    kept.append((el.bbox[1], el.bbox[3]))
+            return kept
+
+        left_non_crossed = _non_crossed(left_content)
+        right_non_crossed = _non_crossed(right_content)
+        if len(left_non_crossed) < 2 or len(right_non_crossed) < 2:
             continue
-        row_left = [el for el in row if (el.bbox[0] + el.bbox[2]) / 2.0 < split_x]
-        row_right = [el for el in row if (el.bbox[0] + el.bbox[2]) / 2.0 >= split_x]
-        if row_left:
-            left_widths.append(max(el.bbox[2] for el in row_left) - min(el.bbox[0] for el in row_left))
-        if row_right:
-            right_widths.append(max(el.bbox[2] for el in row_right) - min(el.bbox[0] for el in row_right))
-        if non_crossing_y0 is None or row.bbox[1] < non_crossing_y0:
-            non_crossing_y0 = row.bbox[1]
-        if non_crossing_y1 is None or row.bbox[3] > non_crossing_y1:
-            non_crossing_y1 = row.bbox[3]
+        left_y = _merge_y_intervals(left_non_crossed, pad=2.0)
+        right_y = _merge_y_intervals(right_non_crossed, pad=2.0)
+        overlap_h = _intervals_overlap_length(left_y, right_y)
+        if overlap_h < 28.0:
+            continue
 
-    if non_crossing_y0 is None or non_crossing_y1 is None or not left_widths or not right_widths:
-        return None
+        # Reject candidate gutters that slice through narrow/off-center text or borders inside the overlap zone
+        ov_y0 = max(left_y[0][0], right_y[0][0])
+        ov_y1 = min(left_y[-1][1], right_y[-1][1])
+        slices_cell = any(
+            ov_y0 <= ((el.bbox[1] + el.bbox[3]) / 2.0) <= ov_y1
+            and not any(cy0 <= ((el.bbox[1] + el.bbox[3]) / 2.0) <= cy1 for cy0, cy1 in cross_y)
+            for el in crossing_els
+        )
+        if slices_cell:
+            continue
 
-    span_y = non_crossing_y1 - non_crossing_y0
-    if span_y < max(50.0, page_height * 0.08):
-        return None
-    if max(left_widths) < page_w * 0.20 or max(right_widths) < page_w * 0.20:
-        return None
+        # Prefer wider clearance between left and right columns near page center
+        max_l = max(el.bbox[2] for el in left_els)
+        min_r = min(el.bbox[0] for el in right_els)
+        corridor_bonus = max(0.0, min(20.0, min_r - max_l))
+        score = overlap_h + corridor_bonus * 2.0 - len(crossing_els) * 1.5 - abs(gx - center_x) * 0.35
+        if best_score is None or score > best_score:
+            best_score = score
+            best_split = round(gx, 1)
 
-    return split_x
+    return best_split
 
 
 def _parse_section_preserving_columns(raw_page, **settings):
-    """Keep 2-column prose & right/left-column tables separated instead of merging into 1-col stream tables."""
+    """Keep 2-column prose & right/left-column tables separated without row-chaining collapse."""
     from pdf2docx.common.Collection import Collection
     from pdf2docx.layout.Column import Column
     from pdf2docx.layout.Section import Section
@@ -1203,25 +1304,78 @@ def _parse_section_preserving_columns(raw_page, **settings):
     if not elements:
         return []
 
-    rows = list(elements.group_by_rows())
     page_w = max(x1_bound - x0_bound, 1.0)
     page_h = max(float(getattr(raw_page, "height", 0.0) or 0.0), 1.0)
-    split_x = _find_dominant_two_column_gutter(rows, x0_bound, x1_bound, page_h)
+    active_els = [
+        el
+        for el in elements
+        if getattr(el, "bbox", None) and not _is_page_background_shape(el, x0_bound, x1_bound, page_h)
+    ]
+    split_x = _find_dominant_two_column_gutter(active_els, x0_bound, x1_bound, page_h)
     if split_x is None:
         return _PDF2DOCX_ORIG_PARSE_SECTION(raw_page, **settings)
 
-    lines = Collection()
+    def _is_spanning_element(el) -> bool:
+        x0, _y0, x1, _y1 = el.bbox
+        w = x1 - x0
+        if w > page_w * 0.28 and x0 < split_x - 6.0 and x1 > split_x + 6.0:
+            return True
+        # Centered wide-enough author/subtitle straddling center
+        mid = (x0 + x1) / 2.0
+        if abs(mid - split_x) <= 28.0 and x0 < split_x - 8.0 and x1 > split_x + 8.0 and w > page_w * 0.18:
+            return True
+        return False
+
+    crossing_els = [el for el in active_els if _is_spanning_element(el)]
+    non_crossing_els = [el for el in active_els if el not in crossing_els]
+
+    # Build contiguous Y-bands of spanning (1-col) elements so non-crossing elements
+    # strictly between two crossing bands form one clean 2-column section.
+    crossing_bands = _merge_y_intervals([(el.bbox[1], el.bbox[3]) for el in crossing_els], pad=1.5)
+
+    # Also treat tiny elements trapped vertically inside a crossing band (same line) as part of that 1-col band
+    band_buckets: list[tuple[str, float, float, list]] = []
+    for by0, by1 in crossing_bands:
+        band_els = [el for el in crossing_els if el.bbox[1] >= by0 - 2.0 and el.bbox[3] <= by1 + 2.0]
+        band_buckets.append(("cross", by0, by1, band_els))
+
+    between_buckets: list[list] = [[] for _ in range(len(band_buckets) + 1)]
+    for el in sorted(non_crossing_els, key=lambda e: (e.bbox[1], e.bbox[0])):
+        ym = (el.bbox[1] + el.bbox[3]) / 2.0
+        placed = False
+        for bi, (_kind, by0, by1, b_els) in enumerate(band_buckets):
+            if by0 <= ym <= by1:
+                b_els.append(el)
+                placed = True
+                break
+            if ym < by0:
+                between_buckets[bi].append(el)
+                placed = True
+                break
+        if not placed:
+            between_buckets[-1].append(el)
+
+    ordered_groups: list[tuple[int, Collection]] = []
+    for bi in range(len(band_buckets) + 1):
+        if between_buckets[bi]:
+            col_els = Collection(between_buckets[bi])
+            left_els = [el for el in col_els if (el.bbox[0] + el.bbox[2]) / 2.0 < split_x]
+            right_els = [el for el in col_els if (el.bbox[0] + el.bbox[2]) / 2.0 >= split_x]
+            if left_els and right_els:
+                ordered_groups.append((2, col_els))
+            else:
+                # Single-sided block inside 2-col corridor (e.g., narrow column continuing at page edge)
+                ordered_groups.append((2 if (right_els and not left_els) else 1, col_els))
+        if bi < len(band_buckets) and band_buckets[bi][3]:
+            ordered_groups.append((1, Collection(band_buckets[bi][3])))
+
     sections = []
+    y_ref = y0_bound
+    min_sec_h = float(settings.get("min_section_height", 20.0))
 
-    def close_section(num_col: int, sec_elements: Collection, y_ref: float) -> None:
+    for num_col, sec_elements in ordered_groups:
         if not sec_elements:
-            return
-        if sections and sections[-1].num_cols == num_col == 1:
-            column = sections[-1][0]
-            column.union_bbox(sec_elements)
-            column.add_elements(sec_elements)
-            return
-
+            continue
         if num_col == 2:
             left_els = Collection([el for el in sec_elements if (el.bbox[0] + el.bbox[2]) / 2.0 < split_x])
             right_els = Collection([el for el in sec_elements if (el.bbox[0] + el.bbox[2]) / 2.0 >= split_x])
@@ -1234,58 +1388,344 @@ def _parse_section_preserving_columns(raw_page, **settings):
                 sec = Section(space=0, columns=[c1, c2])
                 sec.before_space = round(max(v0 - y_ref, 0.0), 1)
                 sections.append(sec)
-                return
+                y_ref = max(c1.bbox[3], c2.bbox[3])
+                continue
+            elif right_els and (right_els.bbox[3] - right_els.bbox[1]) >= min_sec_h:
+                c1 = Column().update_bbox((x0_bound, right_els.bbox[1], split_x, right_els.bbox[1] + 1.0))
+                c2 = Column().update_bbox((split_x, right_els.bbox[1], x1_bound, right_els.bbox[3]))
+                c2.add_elements(right_els)
+                sec = Section(space=0, columns=[c1, c2])
+                sec.before_space = round(max(right_els.bbox[1] - y_ref, 0.0), 1)
+                sections.append(sec)
+                y_ref = c2.bbox[3]
+                continue
 
-        sec = raw_page._create_section(1, sec_elements, (x0_bound, x1_bound), y_ref)
-        if sec:
-            sections.append(sec)
-
-    pre_num_col = 1
-    y_ref = y0_bound
-    min_sec_h = float(settings.get("min_section_height", 20.0))
-
-    for row in rows:
-        crosses_gutter = any(
-            el.bbox[0] < split_x - 6.0
-            and el.bbox[2] > split_x + 6.0
-            and (el.bbox[2] - el.bbox[0]) > page_w * 0.25
-            for el in row
-        )
-        current_num_col = 1 if crosses_gutter else 2
-
-        if current_num_col != pre_num_col:
-            if pre_num_col == 2 and lines:
-                _, ly0, _, ly1 = lines.bbox
-                left_only = all((el.bbox[0] + el.bbox[2]) / 2.0 < split_x for el in lines)
-                right_only = all((el.bbox[0] + el.bbox[2]) / 2.0 >= split_x for el in lines)
-                if (left_only or right_only) and (ly1 - ly0) < min_sec_h:
-                    pre_num_col = 1
-            close_section(pre_num_col, lines, y_ref)
-            if sections:
-                y_ref = sections[-1][-1].bbox[3]
-            lines = Collection(row)
-            pre_num_col = current_num_col
+        if sections and sections[-1].num_cols == 1:
+            column = sections[-1][0]
+            column.union_bbox(sec_elements)
+            column.add_elements(sec_elements)
+            y_ref = column.bbox[3]
         else:
-            lines.extend(row)
+            sec = raw_page._create_section(1, sec_elements, (x0_bound, x1_bound), y_ref)
+            if sec:
+                sec.before_space = round(max(float(getattr(sec, "before_space", 0.0) or 0.0), 0.0), 1)
+                sections.append(sec)
+                y_ref = sec[-1].bbox[3]
 
-    close_section(pre_num_col, lines, y_ref)
     return sections
 
 
+def _split_line_at_wide_gaps(line) -> list:
+    """Split a horizontal pdf2docx Line whenever PyMuPDF glued two columns/cells across a wide gap."""
+    from pdf2docx.image.ImageSpan import ImageSpan
+    from pdf2docx.text.Line import Line
+    from pdf2docx.text.TextSpan import TextSpan
+
+    if not getattr(line, "is_horizontal_text", True) or not getattr(line, "spans", None):
+        return [line]
+    spans = list(line.spans)
+    if any(isinstance(sp, ImageSpan) for sp in spans):
+        return [line]
+
+    segments: list[list[TextSpan]] = [[]]
+
+    def _finish_span_clone(orig_span: TextSpan, chars_subset: list) -> TextSpan:
+        raw_sp = orig_span.store()
+        raw_sp.pop("chars", None)
+        raw_sp["text"] = ""
+        cloned = TextSpan(raw_sp)
+        cloned.chars = list(chars_subset)
+        if cloned.chars:
+            cloned.update_bbox(cloned.cal_bbox())
+        return cloned
+
+    for sp in spans:
+        if not isinstance(sp, TextSpan):
+            segments[-1].append(sp)
+            continue
+        chars = list(getattr(sp, "chars", None) or [])
+        ref_sz = max(float(getattr(sp, "size", 10.0) or 10.0), 6.0)
+        split_thresh = max(12.0, ref_sz * 1.35)
+
+        if segments[-1]:
+            prev_sp = segments[-1][-1]
+            if isinstance(prev_sp, TextSpan) and (float(sp.bbox[0]) - float(prev_sp.bbox[2])) >= split_thresh:
+                segments.append([])
+
+        if len(chars) < 2:
+            if (sp.text or "").strip():
+                segments[-1].append(sp)
+            continue
+
+        # Walk non-space char runs inside a single TextSpan to split on wide visual jumps
+        nonspace_chunks: list[list] = [[]]
+        last_vis_char = None
+        for ch in chars:
+            if ch.c.isspace():
+                if nonspace_chunks[-1]:
+                    nonspace_chunks[-1].append(ch)
+                continue
+            if last_vis_char is not None:
+                gap = float(ch.bbox[0]) - float(last_vis_char.bbox[2])
+                if gap >= split_thresh:
+                    # Trim trailing whitespace from previous chunk before splitting
+                    while nonspace_chunks[-1] and nonspace_chunks[-1][-1].c.isspace():
+                        nonspace_chunks[-1].pop()
+                    if nonspace_chunks[-1]:
+                        nonspace_chunks.append([])
+            nonspace_chunks[-1].append(ch)
+            last_vis_char = ch
+
+        while nonspace_chunks and not nonspace_chunks[-1]:
+            nonspace_chunks.pop()
+        if not nonspace_chunks:
+            continue
+        if len(nonspace_chunks) == 1:
+            segments[-1].append(sp)
+        else:
+            for ci, ch_group in enumerate(nonspace_chunks):
+                if ci > 0 and segments[-1]:
+                    segments.append([])
+                cloned = _finish_span_clone(sp, ch_group)
+                if cloned.text.strip():
+                    segments[-1].append(cloned)
+
+    non_empty_segs = [seg for seg in segments if seg]
+    if len(non_empty_segs) <= 1:
+        return [line]
+
+    result_lines = []
+    for seg in non_empty_segs:
+        new_ln = Line()
+        new_ln.wmode = getattr(line, "wmode", 0)
+        new_ln.dir = list(getattr(line, "dir", [1.0, 0.0]))
+        for s in seg:
+            new_ln.spans.append(s)
+        new_ln.update_bbox(new_ln.spans.bbox)
+        result_lines.append(new_ln)
+    return result_lines
+
+
+def _append_space_to_text_span(span, bbox: tuple[float, float, float, float] | None = None) -> None:
+    from pdf2docx.text.Char import Char
+
+    txt = span.text
+    if txt.endswith((" ", "\t", "\u00a0")):
+        return
+    if span.chars:
+        last_bbox = span.chars[-1].bbox
+        sp_bbox = bbox or (last_bbox[2], last_bbox[1], last_bbox[2] + 2.0, last_bbox[3])
+        span.chars.append(Char({"c": " ", "bbox": sp_bbox}))
+    else:
+        span._text = txt + " "
+
+
+def _is_unicode_word_or_end_punct(ch: str) -> bool:
+    if not ch or ch.isspace():
+        return False
+    return ch.isalnum() or (ch in ",.;:!?)]}/\"'\u2019\u201d%")
+
+
+def _is_unicode_word_or_start_punct(ch: str) -> bool:
+    if not ch or ch.isspace():
+        return False
+    return ch.isalnum() or (ch in "([{\"'`\u2018\u201c/+-~")
+
+
 def _install_pdf2docx_section_hook() -> None:
-    global _PDF2DOCX_ORIG_PARSE_SECTION, _PDF2DOCX_ORIG_ADJUST_LAST_WORD, _PDF2DOCX_ORIG_PARSE_LINE_BREAK
+    global _PDF2DOCX_ORIG_PARSE_SECTION, _PDF2DOCX_ORIG_ADJUST_LAST_WORD, _PDF2DOCX_ORIG_PARSE_LINE_BREAK, _PDF2DOCX_ORIG_SPANS_RESTORE, _PDF2DOCX_ORIG_TEXTBLOCK_PARSE_ALIGNMENT, _PDF2DOCX_ORIG_TEXTBLOCK_PARSE_HSPACE, _PDF2DOCX_ORIG_LINE_MAKE_DOCX, _PDF2DOCX_ORIG_BLOCKS_CLEAN_UP, _PDF2DOCX_ORIG_JOIN_LINES_VERT, _PDF2DOCX_ORIG_CREATE_SECTION
     with _PDF2DOCX_HOOK_LOCK:
         if _PDF2DOCX_ORIG_PARSE_SECTION is None:
             from pdf2docx.page.RawPage import RawPage
 
             _PDF2DOCX_ORIG_PARSE_SECTION = RawPage.parse_section
+            _PDF2DOCX_ORIG_CREATE_SECTION = RawPage._create_section
 
             def _dispatch_parse_section(self, **settings):
                 if getattr(_PDF2DOCX_TLS, "preserve_two_columns", False):
                     return _parse_section_preserving_columns(self, **settings)
                 return _PDF2DOCX_ORIG_PARSE_SECTION(self, **settings)
 
+            def _dispatch_create_section(num_col: int, elements, h_range: tuple, y_ref: float):
+                sec = _PDF2DOCX_ORIG_CREATE_SECTION(num_col, elements, h_range, y_ref)
+                if sec is not None and float(getattr(sec, "before_space", 0.0) or 0.0) < 0.0:
+                    sec.before_space = 0.0
+                return sec
+
             RawPage.parse_section = _dispatch_parse_section
+            RawPage._create_section = staticmethod(_dispatch_create_section)
+
+        if _PDF2DOCX_ORIG_BLOCKS_CLEAN_UP is None:
+            from pdf2docx.layout.Blocks import Blocks
+            from pdf2docx.text.Line import Line as _Line
+            from pdf2docx.text.TextBlock import TextBlock as _TB
+
+            _PDF2DOCX_ORIG_BLOCKS_CLEAN_UP = Blocks.clean_up
+            _PDF2DOCX_ORIG_JOIN_LINES_VERT = Blocks._join_lines_vertically
+
+            def _dispatch_blocks_clean_up(self, float_image_ignorable_gap: float, line_overlap_threshold: float):
+                res = _PDF2DOCX_ORIG_BLOCKS_CLEAN_UP(self, float_image_ignorable_gap, line_overlap_threshold)
+                if getattr(_PDF2DOCX_TLS, "preserve_two_columns", False) and self._instances:
+                    expanded = []
+                    changed_split = False
+                    for item in self._instances:
+                        if isinstance(item, _Line):
+                            parts = _split_line_at_wide_gaps(item)
+                            if len(parts) > 1:
+                                changed_split = True
+                            expanded.extend(parts)
+                        else:
+                            expanded.append(item)
+                    if changed_split:
+                        self.reset(expanded)
+                return res
+
+            def _dispatch_join_lines_vertically(self, max_line_spacing_ratio: float):
+                if not getattr(_PDF2DOCX_TLS, "preserve_two_columns", False) or not self._instances:
+                    return _PDF2DOCX_ORIG_JOIN_LINES_VERT(self, max_line_spacing_ratio)
+
+                idx0, idx1 = (1, 3) if self.is_horizontal_text else (0, 2)
+
+                def _v_bdy(blk):
+                    b = blk.bbox
+                    return b[idx0], b[idx1]
+
+                def _line_h(line):
+                    span = max(line.spans, key=lambda s: len(s.text))
+                    h = span.bbox.height if line.is_horizontal_text else span.bbox.width
+                    return round(h, 2)
+
+                # Ignore negative horizontal-same-row overlaps (<-2pt) when computing vertical line spacing!
+                distances = []
+                row_tops_bottoms = []
+                for blk in self._instances:
+                    if not isinstance(blk, _Line):
+                        continue
+                    y0, y1 = _v_bdy(blk)
+                    if row_tops_bottoms and blk.in_same_row(row_tops_bottoms[-1][2]):
+                        prev_y0, prev_y1, prev_ln = row_tops_bottoms[-1]
+                        row_tops_bottoms[-1] = (min(prev_y0, y0), max(prev_y1, y1), prev_ln)
+                    else:
+                        row_tops_bottoms.append((y0, y1, blk))
+
+                for k in range(1, len(row_tops_bottoms)):
+                    d = round(row_tops_bottoms[k][0] - row_tops_bottoms[k - 1][1], 2)
+                    if d >= -2.5:
+                        distances.append(d)
+
+                ref_dis = max(distances, key=distances.count) if distances else 0.0
+
+                blocks = []
+                lines = []
+
+                def close_tb():
+                    if not lines:
+                        return
+                    tb = _TB()
+                    tb.add(lines)
+                    blocks.append(tb)
+                    lines.clear()
+
+                for blk in self._instances:
+                    if blk.__class__.__name__ == "TableBlock":
+                        close_tb()
+                        blocks.append(blk)
+                    else:
+                        ref_line = lines[-1] if lines else None
+                        if not ref_line or ref_line.in_same_row(blk):
+                            start_new = False
+                        elif blk.image_spans or ref_line.image_spans:
+                            start_new = True
+                        else:
+                            # Compare vertical gap against the physical row's vertical baseline range
+                            cur_row_lines = [ln for ln in lines if ln.in_same_row(ref_line)]
+                            row_y1 = max(_v_bdy(ln)[1] for ln in cur_row_lines)
+                            v_dist = round(_v_bdy(blk)[0] - row_y1, 2)
+                            if v_dist <= ref_dis + 1.2 and ref_dis <= max_line_spacing_ratio * _line_h(ref_line):
+                                start_new = False
+                            else:
+                                start_new = True
+                        if start_new:
+                            close_tb()
+                        lines.append(blk)
+
+                close_tb()
+                return blocks
+
+            Blocks.clean_up = _dispatch_blocks_clean_up
+            Blocks._join_lines_vertically = _dispatch_join_lines_vertically
+
+        if _PDF2DOCX_ORIG_SPANS_RESTORE is None:
+            from pdf2docx.image.ImageSpan import ImageSpan
+            from pdf2docx.text.Spans import Spans
+            from pdf2docx.text.TextSpan import TextSpan
+
+            _PDF2DOCX_ORIG_SPANS_RESTORE = Spans.restore
+
+            def _dispatch_spans_restore(self, raws: list):
+                if not getattr(_PDF2DOCX_TLS, "preserve_two_columns", False):
+                    return _PDF2DOCX_ORIG_SPANS_RESTORE(self, raws)
+
+                pending_space = False
+                for raw_span in raws:
+                    if "image" in raw_span:
+                        span = ImageSpan(raw_span)
+                        self.append(span)
+                        pending_space = False
+                        continue
+                    span = TextSpan(raw_span)
+                    if not span.text.strip() and not span.style:
+                        if self._instances and isinstance(self._instances[-1], TextSpan):
+                            pending_space = True
+                        continue
+                    if pending_space and self._instances and isinstance(self._instances[-1], TextSpan):
+                        if not span.text.startswith((" ", "\t", "\u00a0")):
+                            _append_space_to_text_span(self._instances[-1])
+                        pending_space = False
+                    elif self._instances and isinstance(self._instances[-1], TextSpan):
+                        prev = self._instances[-1]
+                        prev_txt = prev.text
+                        cur_txt = span.text
+                        if (
+                            prev_txt
+                            and cur_txt
+                            and not prev_txt[-1].isspace()
+                            and not cur_txt[0].isspace()
+                        ):
+                            gap = float(span.bbox[0]) - float(prev.bbox[2])
+                            ref_sz = min(float(getattr(prev, "size", 10.0) or 10.0), float(getattr(span, "size", 10.0) or 10.0))
+                            if gap >= max(0.8, ref_sz * 0.13) and _is_unicode_word_or_end_punct(prev_txt[-1]):
+                                _append_space_to_text_span(prev)
+                    self.append(span)
+                return self
+
+            Spans.restore = _dispatch_spans_restore
+
+        if _PDF2DOCX_ORIG_LINE_MAKE_DOCX is None:
+            from pdf2docx.text.Line import Line
+            from pdf2docx.text.TextSpan import TextSpan as _TS
+
+            _PDF2DOCX_ORIG_LINE_MAKE_DOCX = Line.make_docx
+
+            def _dispatch_line_make_docx(self, p):
+                if getattr(_PDF2DOCX_TLS, "preserve_two_columns", False) and getattr(self, "spans", None):
+                    spans_list = list(self.spans)
+                    for si in range(len(spans_list) - 1):
+                        s1 = spans_list[si]
+                        s2 = spans_list[si + 1]
+                        if not isinstance(s1, _TS) or not isinstance(s2, _TS):
+                            continue
+                        t1 = s1.text
+                        t2 = s2.text
+                        if not t1 or not t2 or t1[-1].isspace() or t2[0].isspace():
+                            continue
+                        gap = float(s2.bbox[0]) - float(s1.bbox[2])
+                        min_sz = min(float(getattr(s1, "size", 10.0) or 10.0), float(getattr(s2, "size", 10.0) or 10.0))
+                        if gap >= max(0.8, min_sz * 0.13) and not t1.endswith("-"):
+                            _append_space_to_text_span(s1)
+                return _PDF2DOCX_ORIG_LINE_MAKE_DOCX(self, p)
+
+            Line.make_docx = _dispatch_line_make_docx
 
         if _PDF2DOCX_ORIG_ADJUST_LAST_WORD is None:
             from pdf2docx.text.Lines import Lines
@@ -1295,19 +1735,24 @@ def _install_pdf2docx_section_hook() -> None:
             _PDF2DOCX_ORIG_PARSE_LINE_BREAK = Lines.parse_line_break
 
             def _dispatch_adjust_last_word(self, delete_end_line_hyphen: bool):
-                if getattr(_PDF2DOCX_TLS, "preserve_two_columns", False) and delete_end_line_hyphen:
-                    for i, line in enumerate(self._instances[:-1]):
-                        if not getattr(line, "spans", None) or not getattr(self._instances[i + 1], "spans", None):
-                            continue
-                        end_span = line.spans[-1]
-                        start_span = self._instances[i + 1].spans[0]
-                        if not isinstance(end_span, TextSpan) or not isinstance(start_span, TextSpan):
-                            continue
-                        end_chars = end_span.chars
-                        start_chars = start_span.chars
-                        if not end_chars or not start_chars:
-                            continue
-                        # Strip trailing spaces right after hyphen before lowercase continuation
+                if not getattr(_PDF2DOCX_TLS, "preserve_two_columns", False):
+                    return _PDF2DOCX_ORIG_ADJUST_LAST_WORD(self, delete_end_line_hyphen)
+
+                for i, line in enumerate(self._instances[:-1]):
+                    nxt_line = self._instances[i + 1]
+                    if not getattr(line, "spans", None) or not getattr(nxt_line, "spans", None):
+                        continue
+                    end_span = line.spans[-1]
+                    start_span = nxt_line.spans[0]
+                    if not isinstance(end_span, TextSpan) or not isinstance(start_span, TextSpan):
+                        continue
+                    end_chars = end_span.chars
+                    start_chars = start_span.chars
+                    if not end_chars or not start_chars:
+                        continue
+
+                    same_row = line.in_same_row(nxt_line)
+                    if delete_end_line_hyphen and not same_row:
                         while len(end_chars) >= 2 and end_chars[-1].c == " " and end_chars[-2].c == "-":
                             end_chars[-1].c = ""
                             end_chars.pop()
@@ -1315,20 +1760,174 @@ def _install_pdf2docx_section_hook() -> None:
                         nxt_c = next((ch.c for ch in start_chars if ch.c != " "), "")
                         if end_c.endswith("-") and nxt_c and nxt_c[0].islower():
                             setattr(line, "_fly_hyphen_joined", True)
-                return _PDF2DOCX_ORIG_ADJUST_LAST_WORD(self, delete_end_line_hyphen)
+                            end_chars[-1].c = ""
+                            continue
+
+                    end_c = end_chars[-1].c if end_chars else ""
+                    nxt_c = start_chars[0].c if start_chars else ""
+                    if end_c and nxt_c and not end_c[-1].isspace() and not nxt_c[0].isspace():
+                        if same_row:
+                            gap = float(nxt_line.bbox[0]) - float(line.bbox[2])
+                            min_sz = min(float(getattr(end_span, "size", 10.0) or 10.0), float(getattr(start_span, "size", 10.0) or 10.0))
+                            if gap >= max(0.8, min_sz * 0.12) and not getattr(nxt_line, "tab_stop", 0):
+                                end_chars[-1].c += " "
+                        elif _is_unicode_word_or_end_punct(end_c[-1]) and _is_unicode_word_or_start_punct(nxt_c[0]):
+                            tail_txt = (getattr(line, "text", "") or "").rstrip()
+                            last_tok = tail_txt.rsplit(None, 1)[-1] if tail_txt else ""
+                            is_split_url = (
+                                last_tok.endswith(("/", "=", "&", "?", "#", "_"))
+                                and ("://" in last_tok or "www." in last_tok or last_tok.count("/") >= 2)
+                            )
+                            if not is_split_url:
+                                end_chars[-1].c += " "
+
+                return None
 
             def _dispatch_parse_line_break(self, bbox, line_break_width_ratio: float, line_break_free_space_ratio: float):
                 res = _PDF2DOCX_ORIG_PARSE_LINE_BREAK(
                     self, bbox, line_break_width_ratio, line_break_free_space_ratio
                 )
                 if getattr(_PDF2DOCX_TLS, "preserve_two_columns", False):
-                    for line in self._instances:
-                        if getattr(line, "_fly_hyphen_joined", False):
-                            line.line_break = 0
+                    from pdf2docx.common.share import TextAlignment
+
+                    block = self.parent
+                    is_justify = getattr(block, "alignment", None) == TextAlignment.JUSTIFY
+                    rows = self.group_by_physical_rows()
+                    block_txt = " ".join(ln.text.strip() for ln in self._instances if getattr(ln, "text", None))
+                    is_bib_ref = bool(re.match(r"^\[\d{1,3}\]\s*", block_txt))
+                    for r_idx, row in enumerate(rows[:-1]):
+                        end_line = row[-1]
+                        if getattr(end_line, "_fly_hyphen_joined", False):
+                            end_line.line_break = 0
+                            continue
+                        nxt_txt = rows[r_idx + 1][0].text.strip() if rows[r_idx + 1] else ""
+                        cur_txt = end_line.text.strip()
+                        # Never keep <w:br/> inside JUSTIFY before URLs, lowercase continuations, or bib items
+                        if is_justify and (
+                            re.search(r"(https?://|arxiv:|doi:)", nxt_txt, re.I)
+                            or re.search(r"(Available:|DOI:)$", cur_txt, re.I)
+                            or (nxt_txt and nxt_txt[0].islower())
+                            or is_bib_ref
+                        ):
+                            end_line.line_break = 0
                 return res
 
             Lines.adjust_last_word = _dispatch_adjust_last_word
             Lines.parse_line_break = _dispatch_parse_line_break
+
+        if _PDF2DOCX_ORIG_TEXTBLOCK_PARSE_ALIGNMENT is None:
+            from pdf2docx.common.share import TextAlignment
+            from pdf2docx.text.TextBlock import TextBlock
+
+            _PDF2DOCX_ORIG_TEXTBLOCK_PARSE_ALIGNMENT = TextBlock._parse_alignment
+            _PDF2DOCX_ORIG_TEXTBLOCK_PARSE_HSPACE = TextBlock.parse_horizontal_spacing
+
+            def _looks_like_stretched_flow_block(block, rows: list, idx0: int, idx1: int, f: float) -> bool:
+                if not rows:
+                    return False
+                block_w = abs(block.bbox[idx1] - block.bbox[idx0])
+                first_txt = " ".join(ln.text.strip() for ln in rows[0]) if rows[0] else ""
+                is_bib_or_numbered = bool(re.match(r"^(\[\d{1,3}\]|\d{1,3}[\)\.])", first_txt))
+                max_row_gap = max(
+                    (
+                        (r[k].bbox[idx0] - r[k - 1].bbox[idx1]) * f
+                        for r in rows
+                        if len(r) > 1
+                        for k in range(1, len(r))
+                    ),
+                    default=0.0,
+                )
+                if len(rows) == 1:
+                    r0 = rows[0]
+                    # A stretched single-row continuation from a justified line (not table headers)
+                    if len(r0) >= 3 and max_row_gap < max(34.0, block_w * 0.20):
+                        full_line_txt = " ".join(ln.text.strip() for ln in r0)
+                        if re.search(r"(https?://|Available:|DOI:|^\[\d+\])", full_line_txt, re.I) or (
+                            full_line_txt and full_line_txt[0].islower()
+                        ):
+                            return True
+                    return False
+
+                full_rows = sum(
+                    1
+                    for r in rows
+                    if len(r) == 1 and abs(r[0].bbox[idx1] - r[0].bbox[idx0]) >= block_w * 0.70
+                )
+                if (full_rows >= 1 or is_bib_or_numbered) and max_row_gap < max(38.0, block_w * 0.22):
+                    return True
+                return False
+
+            def _dispatch_parse_alignment(
+                self,
+                bbox,
+                text_direction_param: tuple,
+                line_separate_threshold: float,
+                lines_left_aligned_threshold: float,
+                lines_right_aligned_threshold: float,
+                lines_center_aligned_threshold: float,
+            ):
+                if not getattr(_PDF2DOCX_TLS, "preserve_two_columns", False):
+                    return _PDF2DOCX_ORIG_TEXTBLOCK_PARSE_ALIGNMENT(
+                        self,
+                        bbox,
+                        text_direction_param,
+                        line_separate_threshold,
+                        lines_left_aligned_threshold,
+                        lines_right_aligned_threshold,
+                        lines_center_aligned_threshold,
+                    )
+
+                idx0, idx1, f = text_direction_param
+                rows = self.lines.group_by_physical_rows()
+                eff_sep = line_separate_threshold
+                if _looks_like_stretched_flow_block(self, rows, idx0, idx1, f):
+                    eff_sep = max(line_separate_threshold, 42.0)
+
+                align = _PDF2DOCX_ORIG_TEXTBLOCK_PARSE_ALIGNMENT(
+                    self,
+                    bbox,
+                    text_direction_param,
+                    eff_sep,
+                    lines_left_aligned_threshold,
+                    lines_right_aligned_threshold,
+                    lines_center_aligned_threshold,
+                )
+                # Switch stretched reference entries with embedded URLs from JUSTIFY -> LEFT
+                # so short lines right before a wrapped URL don't stretch giant word gaps.
+                if align == TextAlignment.JUSTIFY:
+                    txt = self.text.strip()
+                    if re.match(r"^\[\d{1,3}\]", txt) and re.search(r"(https?://|Available:|DOI:|arXiv:)", txt, re.I):
+                        align = TextAlignment.LEFT
+                return align
+
+            def _dispatch_parse_hspace(
+                self,
+                bbox,
+                line_separate_threshold: float,
+                line_break_width_ratio: float,
+                line_break_free_space_ratio: float,
+                lines_left_aligned_threshold: float,
+                lines_right_aligned_threshold: float,
+                lines_center_aligned_threshold: float,
+            ):
+                if getattr(_PDF2DOCX_TLS, "preserve_two_columns", False):
+                    idx0, idx1, f = (0, 2, 1.0) if self.is_horizontal_text else (3, 1, -1.0)
+                    rows = self.lines.group_by_physical_rows()
+                    if _looks_like_stretched_flow_block(self, rows, idx0, idx1, f):
+                        line_separate_threshold = max(line_separate_threshold, 42.0)
+                return _PDF2DOCX_ORIG_TEXTBLOCK_PARSE_HSPACE(
+                    self,
+                    bbox,
+                    line_separate_threshold,
+                    line_break_width_ratio,
+                    line_break_free_space_ratio,
+                    lines_left_aligned_threshold,
+                    lines_right_aligned_threshold,
+                    lines_center_aligned_threshold,
+                )
+
+            TextBlock._parse_alignment = _dispatch_parse_alignment
+            TextBlock.parse_horizontal_spacing = _dispatch_parse_hspace
 
 
 def _set_paragraph_tiny_mark_height(paragraph) -> None:
@@ -1351,24 +1950,82 @@ def _set_paragraph_tiny_mark_height(paragraph) -> None:
 
 def _clean_text_and_hyphens(value: str) -> str:
     cleaned = _clean_text(value).replace("\u00ad", "")
-    return _HYPHEN_WRAP_RE.sub(r"\1\2", cleaned)
+    cleaned = _HYPHEN_WRAP_RE.sub(r"\1\2", cleaned)
+    return cleaned
+
+
+def _normalize_marker_spacing_in_paragraph(paragraph) -> bool:
+    """Restore a space after list/reference markers like [8]Khronos, 1)Room, A.Local."""
+    from docx.text.run import Run
+
+    runs = [Run(r_el, paragraph) for r_el in paragraph._p.xpath(".//w:r")]
+    first_nonempty = next((r for r in runs if r.text and r.text.strip()), None)
+    if first_nonempty is None:
+        return False
+
+    changed = False
+    txt = first_nonempty.text
+    fixed = _MARKER_SPACE_RE.sub(r"\1 ", txt)
+    fixed = _SECTION_DOT_SPACE_RE.sub(r"\1 ", fixed)
+    if fixed != txt:
+        first_nonempty.text = fixed
+        changed = True
+    elif re.fullmatch(r"(\[\d{1,3}\]|\d{1,3}\)|[A-Z]\.)", txt.strip()):
+        idx = runs.index(first_nonempty)
+        for nxt in runs[idx + 1 :]:
+            if nxt.text:
+                if not txt.endswith(" ") and not nxt.text[0].isspace():
+                    first_nonempty.text = txt + " "
+                    changed = True
+                break
+    return changed
 
 
 def _merge_cross_run_hyphens(runs: list) -> bool:
     changed = False
-    for idx in range(len(runs) - 1):
+    idx = 0
+    while idx < len(runs) - 1:
         cur_txt = runs[idx].text or ""
-        nxt_txt = runs[idx + 1].text or ""
-        if not cur_txt or not nxt_txt:
+        if not cur_txt:
+            idx += 1
             continue
         m_left = re.search(r"([A-Za-zÀ-ỹ]{2,})-(?:\u00ad|\s)*$", cur_txt)
-        m_right = re.match(r"^\s+([a-zà-ỹ]{2,})", nxt_txt)
-        if m_left and m_right and m_right.group(1) not in {"and", "or", "to", "for", "of", "in"}:
-            # Avoid corrupting dash phrases like "word - next"
+        if not m_left:
+            idx += 1
+            continue
+
+        # Look ahead past optional empty <w:br/> runs emitted by line breaks
+        nxt_idx = idx + 1
+        bridge_br_runs = []
+        while nxt_idx < len(runs) and not (runs[nxt_idx].text or ""):
+            if runs[nxt_idx]._r.find(qn("w:br")) is not None:
+                bridge_br_runs.append(runs[nxt_idx])
+                nxt_idx += 1
+                continue
+            break
+        if nxt_idx >= len(runs):
+            break
+
+        nxt_txt = runs[nxt_idx].text or ""
+        m_right = re.match(r"^\s*([a-zà-ỹ]{2,})", nxt_txt)
+        if (
+            m_right
+            and (bridge_br_runs or nxt_txt[0].isspace())
+            and m_right.group(1) not in {"and", "or", "to", "for", "of", "in"}
+        ):
             prefix_before_hyphen = cur_txt[: m_left.end(1)]
             runs[idx].text = cur_txt[: m_left.start(1)] + prefix_before_hyphen
-            runs[idx + 1].text = nxt_txt[m_right.start(1) :]
+            runs[nxt_idx].text = nxt_txt[m_right.start(1) :]
+            for br_run in bridge_br_runs:
+                for br_el in list(br_run._r.findall(qn("w:br"))):
+                    br_run._r.remove(br_el)
+                parent = br_run._r.getparent()
+                if parent is not None and len(br_run._r) == 0:
+                    parent.remove(br_run._r)
             changed = True
+            idx = nxt_idx
+            continue
+        idx += 1
     return changed
 
 
@@ -1763,6 +2420,9 @@ def _postprocess_pdf2docx_bytes(docx_bytes: bytes, font_scale_pct: int = 100) ->
                 if _unwrap_nested_hyperlinks(p):
                     changed = True
 
+                if _normalize_marker_spacing_in_paragraph(p):
+                    changed = True
+
                 runs = _all_paragraph_runs(p)
                 para_text_len = sum(len((r.text or "").strip()) for r in runs)
                 apply_scale = font_scale_pct < 100 and para_text_len >= 16
@@ -1781,6 +2441,24 @@ def _postprocess_pdf2docx_bytes(docx_bytes: bytes, font_scale_pct: int = 100) ->
                             changed = True
                 if len(runs) > 1 and _merge_cross_run_hyphens(runs):
                     changed = True
+
+                # Clean up leftover stray <w:br/> inside justified prose or bib paragraphs
+                # that force short lines to stretch giant gaps across the column.
+                p_txt = "".join(p._p.itertext()).strip()
+                if p.alignment == WD_ALIGN_PARAGRAPH.JUSTIFY and len(p_txt) >= 60:
+                    br_runs = [r for r in _all_paragraph_runs(p) if r._r.find(qn("w:br")) is not None]
+                    if br_runs and not any(
+                        tok in p_txt for tok in ("1)", "2)", "3)", "4)", "•", "— ")
+                    ):
+                        for br_run in br_runs:
+                            for br_el in list(br_run._r.findall(qn("w:br"))):
+                                if (br_el.get(qn("w:type")) or "textWrapping") == "textWrapping":
+                                    br_run._r.remove(br_el)
+                                    changed = True
+                            if len(br_run._r) == 0:
+                                br_run._r.getparent().remove(br_run._r)
+                            elif not (br_run.text or ""):
+                                br_run.text = " "
 
                 p_xml = p._p.xml
                 has_media = ("graphicData" in p_xml) or ("pict" in p_xml)
@@ -1817,6 +2495,125 @@ def _postprocess_pdf2docx_bytes(docx_bytes: bytes, font_scale_pct: int = 100) ->
                         p.paragraph_format.right_indent = Pt(0)
                         changed = True
 
+        def _compact_table_margins(tbl) -> None:
+            nonlocal changed
+            tbl_pr = tbl._tbl.find(qn("w:tblPr"))
+            if tbl_pr is None:
+                return
+            cell_mar = tbl_pr.find(qn("w:tblCellMar"))
+            if cell_mar is None:
+                cell_mar = OxmlElement("w:tblCellMar")
+                tbl_pr.append(cell_mar)
+            targets = {"top": "20", "left": "36", "bottom": "20", "right": "36"}
+            for side, val in targets.items():
+                el = cell_mar.find(qn(f"w:{side}"))
+                if el is None:
+                    el = OxmlElement(f"w:{side}")
+                    cell_mar.append(el)
+                if el.get(qn("w:w")) != val or el.get(qn("w:type")) != "dxa":
+                    el.set(qn("w:w"), val)
+                    el.set(qn("w:type"), "dxa")
+                    changed = True
+
+        def _row_has_border_divider(row_above, row_below) -> bool:
+            for tr in (row_above._tr, row_below._tr):
+                for tc in tr.findall(qn("w:tc")):
+                    tc_pr = tc.find(qn("w:tcPr"))
+                    if tc_pr is not None and (tc_pr.find(qn("w:gridSpan")) is not None or tc_pr.find(qn("w:vMerge")) is not None):
+                        return True
+                    borders = tc_pr.find(qn("w:tcBorders")) if tc_pr is not None else None
+                    if borders is not None:
+                        tag = "w:bottom" if tr is row_above._tr else "w:top"
+                        b_el = borders.find(qn(tag))
+                        if b_el is not None:
+                            b_val = (b_el.get(qn("w:val")) or "").lower()
+                            if b_val not in ("", "none", "nil"):
+                                return True
+            return False
+
+        def _merge_wrapped_table_rows(tbl) -> None:
+            nonlocal changed
+            rows = list(tbl.rows)
+            if len(rows) < 2 or len(tbl.columns) < 2:
+                return
+            merged_indices = True
+            while merged_indices:
+                merged_indices = False
+                rows = list(tbl.rows)
+                for r_idx in range(1, len(rows)):
+                    r_prev = rows[r_idx - 1]
+                    r_cur = rows[r_idx]
+                    prev_cells = list(r_prev.cells)
+                    cur_cells = list(r_cur.cells)
+                    if len(prev_cells) != len(cur_cells):
+                        continue
+                    tr_cur_xml = r_cur._tr.xml
+                    tr_prev_xml = r_prev._tr.xml
+                    if any(tok in tr_cur_xml or tok in tr_prev_xml for tok in ("graphicData", "pict", "<w:tbl")):
+                        continue
+                    if _row_has_border_divider(r_prev, r_cur):
+                        continue
+
+                    p_texts = [" ".join(c_p.text.strip() for c_p in c.paragraphs if c_p.text.strip()) for c in prev_cells]
+                    c_texts = [" ".join(c_p.text.strip() for c_p in c.paragraphs if c_p.text.strip()) for c in cur_cells]
+                    non_empty_cur = [i for i, t in enumerate(c_texts) if t]
+                    non_empty_prev = [i for i, t in enumerate(p_texts) if t]
+                    if not non_empty_cur or not non_empty_prev:
+                        continue
+
+                    all_start_cont = all(
+                        bool(re.match(r"^([a-zà-ỹ\)\]]|\d+\)|view\)|[KMGT]?B\)|\(\d|\(1-)", c_texts[i]))
+                        for i in non_empty_cur
+                    )
+                    single_sparse_paren = (
+                        len(non_empty_cur) == 1
+                        and len(non_empty_prev) >= 3
+                        and bool(p_texts[non_empty_cur[0]])
+                        and c_texts[non_empty_cur[0]].startswith("(")
+                    )
+                    any_hyphen_or_comma = any(
+                        p_texts[i].endswith(("-", ",", "/")) or p_texts[i].endswith("(")
+                        for i in non_empty_cur
+                        if p_texts[i]
+                    )
+                    sparse_wrap = len(non_empty_cur) <= max(1, len(cur_cells) // 2) and len(non_empty_cur) < len(non_empty_prev)
+                    full_width_hyphen_wrap = (
+                        len(non_empty_cur) <= len(non_empty_prev)
+                        and any_hyphen_or_comma
+                        and all(p_texts[i] for i in non_empty_cur)
+                        and all(len(c_texts[i]) <= 36 for i in non_empty_cur)
+                    )
+                    if len(rows) == 2 and not (single_sparse_paren or full_width_hyphen_wrap):
+                        continue
+                    continuation_ok = (
+                        single_sparse_paren
+                        or (sparse_wrap and (all_start_cont or any_hyphen_or_comma))
+                        or full_width_hyphen_wrap
+                    )
+                    if not continuation_ok:
+                        continue
+
+                    for ci in non_empty_cur:
+                        prev_cell = prev_cells[ci]
+                        cur_text = c_texts[ci]
+                        target_p = prev_cell.paragraphs[-1] if prev_cell.paragraphs else prev_cell.add_paragraph()
+                        p_runs = _all_paragraph_runs(target_p)
+                        last_run = next((r for r in reversed(p_runs) if r.text), None)
+                        prev_s = p_texts[ci]
+                        if last_run is not None and re.search(r"[A-Za-zÀ-ỹ]{2}-$", prev_s) and cur_text and cur_text[0].islower() and not re.search(r"\d-$", prev_s):
+                            last_run.text = re.sub(r"-$", "", last_run.text) + cur_text
+                        else:
+                            if last_run is not None and not last_run.text.endswith(" "):
+                                last_run.text += " " + cur_text
+                            else:
+                                target_p.add_run(cur_text)
+
+                    parent_tbl = tbl._tbl
+                    parent_tbl.remove(r_cur._tr)
+                    changed = True
+                    merged_indices = True
+                    break
+
         def _process_tables(tables) -> None:
             nonlocal changed
             for tbl in list(tables):
@@ -1826,13 +2623,39 @@ def _postprocess_pdf2docx_bytes(docx_bytes: bytes, font_scale_pct: int = 100) ->
                         parent.remove(tbl._tbl)
                         changed = True
                     continue
+                _compact_table_margins(tbl)
+                _merge_wrapped_table_rows(tbl)
+                # Fold an immediately following tiny orphan wrap (e.g. 'MB)' or 'view)') into an unclosed cell of the last row
+                nxt_sib = tbl._tbl.getnext()
+                if nxt_sib is not None and nxt_sib.tag == qn("w:p") and tbl.rows:
+                    sib_txt = "".join(t_el.text or "" for t_el in nxt_sib.xpath(".//w:t")).strip()
+                    sib_has_media = ("graphicData" in nxt_sib.xml) or ("pict" in nxt_sib.xml)
+                    if not sib_has_media and sib_txt and len(sib_txt) <= 22 and re.match(r"^(?:[KMGT]?B\)|[a-zà-ỹ\)\]]{2,}|view\)|loops\)|faces\))\.?$", sib_txt):
+                        last_cells = list(tbl.rows[-1].cells)
+                        for lc in reversed(last_cells):
+                            lc_txt = " ".join(c_p.text.strip() for c_p in lc.paragraphs if c_p.text.strip())
+                            if lc_txt and (lc_txt.count("(") > lc_txt.count(")") or lc_txt.endswith("-")):
+                                target_p = lc.paragraphs[-1] if lc.paragraphs else lc.add_paragraph()
+                                p_runs = _all_paragraph_runs(target_p)
+                                last_run = next((r for r in reversed(p_runs) if r.text), None)
+                                if last_run is not None and re.search(r"[A-Za-zÀ-ỹ]{2}-$", lc_txt) and sib_txt[0].islower():
+                                    last_run.text = re.sub(r"-$", "", last_run.text) + sib_txt
+                                elif last_run is not None and not last_run.text.endswith(" "):
+                                    last_run.text += " " + sib_txt
+                                else:
+                                    target_p.add_run(sib_txt)
+                                sib_parent = nxt_sib.getparent()
+                                if sib_parent is not None:
+                                    sib_parent.remove(nxt_sib)
+                                changed = True
+                                break
                 for row in tbl.rows:
                     if row.height_rule == WD_ROW_HEIGHT.EXACTLY:
                         row.height_rule = WD_ROW_HEIGHT.AT_LEAST
                         changed = True
                     tr_xml = row._tr.xml
-                    row_has_media = ("graphicData" in tr_xml) or ("pict" in tr_xml) or ("w:tbl" in row._tr.xpath("./w:tc//w:tbl") and True)
-                    row_text_len = sum(len("".join(p._p.itertext()).strip()) for c in row.cells for p in c.paragraphs)
+                    row_has_media = ("graphicData" in tr_xml) or ("pict" in tr_xml) or bool(row._tr.xpath("./w:tc//w:tbl"))
+                    row_text_len = len("".join(t_el.text or "" for c in row.cells for t_el in c._tc.xpath(".//w:t")).strip())
                     if not row_has_media and row_text_len <= 80 and row.height and row.height > Pt(34):
                         row.height = Pt(22)
                         changed = True

@@ -22,7 +22,60 @@ from services.job_queue import conversion_queue
 from services.translation import build_docx_from_translation
 from services.translation.html_extractor import pdf_to_html_pages
 
-# Upload limits: unlimited (no cap applied)
+def _parse_max_file_size_mb() -> int:
+    raw = os.environ.get("MAX_FREE_FILE_SIZE_MB", "20").strip()
+    try:
+        return max(1, min(100, int(raw)))
+    except ValueError:
+        return 20
+
+
+MAX_FREE_FILE_SIZE_MB = _parse_max_file_size_mb()
+MAX_FREE_FILE_SIZE_BYTES = MAX_FREE_FILE_SIZE_MB * 1024 * 1024
+
+
+def _oversized_upload_detail(label: str, size_bytes: int | None = None) -> str:
+    size_part = f" ({size_bytes / (1024 * 1024):.1f} MB)" if size_bytes is not None else ""
+    return (
+        f"{label}{size_part} vượt quá giới hạn miễn phí tối đa {MAX_FREE_FILE_SIZE_MB} MB. "
+        "Vui lòng giảm dung lượng file (gói mở rộng dung lượng sẽ được bổ sung sau)."
+    )
+
+
+async def _read_validated_upload(file: UploadFile, label: str = "File tải lên") -> bytes:
+    """Read an UploadFile in chunks and enforce MAX_FREE_FILE_SIZE_MB early."""
+    declared_size = getattr(file, "size", None)
+    if declared_size is not None and declared_size > MAX_FREE_FILE_SIZE_BYTES:
+        raise HTTPException(status_code=413, detail=_oversized_upload_detail(label, declared_size))
+
+    chunks: list[bytes] = []
+    total = 0
+    chunk_size = 1024 * 1024
+    while True:
+        chunk = await file.read(chunk_size)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_FREE_FILE_SIZE_BYTES:
+            raise HTTPException(status_code=413, detail=_oversized_upload_detail(label))
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+async def _read_validated_batch_uploads(files: list[UploadFile]) -> list[bytes]:
+    """Read multiple uploads while enforcing per-file and total free-tier size limits."""
+    contents: list[bytes] = []
+    running_total = 0
+    for f in files:
+        data = await _read_validated_upload(f, f"File '{f.filename or 'tài liệu'}'")
+        running_total += len(data)
+        if running_total > MAX_FREE_FILE_SIZE_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=_oversized_upload_detail("Tổng dung lượng các file", running_total),
+            )
+        contents.append(data)
+    return contents
 
 import urllib.parse
 def make_safe_filename_header(filename: str) -> str:
@@ -52,12 +105,14 @@ async def build_info():
         "service": "Fly FILE API",
         "version": "v2.6.0",
         "deployment": "production",
+        "max_file_size_mb": MAX_FREE_FILE_SIZE_MB,
         "features": [
             "queued-sse-conversion",
             "multi-page-pdf-to-word",
             "offline-ocr-vie-eng",
             "libreoffice-word-to-pdf",
             "direct-xml-word-fallback",
+            "free-tier-upload-limit",
         ]
     }
 
@@ -91,7 +146,7 @@ async def api_merge(
     output_name: str = Form(default=""),
 ):
     try:
-        file_contents = [await f.read() for f in files]
+        file_contents = await _read_validated_batch_uploads(files)
         rot_list = json.loads(rotations) if rotations else []
         merged_pdf = merge_pdfs(file_contents, rot_list if rot_list else None)
         base = output_name.strip() or (files[0].filename or "merged").rsplit(".", 1)[0]
@@ -117,7 +172,7 @@ async def api_merge_pages(
     """
     try:
         manifest_data = json.loads(manifest)
-        file_contents = [await f.read() for f in files]
+        file_contents = await _read_validated_batch_uploads(files)
         merged_pdf = merge_pages_by_manifest(file_contents, manifest_data)
         base = output_name.strip() or (files[0].filename or "merged").rsplit(".", 1)[0]
         out_name = f"{base}_merged.pdf"
@@ -146,13 +201,15 @@ async def api_compress(
                 detail=f"File không hợp lệ: '{filename}'. Công cụ Nén PDF chỉ hỗ trợ file PDF (.pdf)."
             )
         
-        content = await file.read()
+        content = await _read_validated_upload(file, "File PDF")
         compressed = compress_pdf(content, level=level)
         return StreamingResponse(
             io.BytesIO(compressed),
             media_type="application/pdf",
             headers={"Content-Disposition": make_safe_filename_header(f"compressed_{file.filename}")}
         )
+    except HTTPException:
+        raise
     except Exception:
         import traceback
         tb = traceback.format_exc()
@@ -192,7 +249,7 @@ async def api_translate_pdf_html(
         # Fail once with an actionable message instead of returning one red
         # "Translation failed" placeholder for every page.
         get_gemini_api_key()
-        content = await file.read()
+        content = await _read_validated_upload(file, "File PDF")
         all_doc_pages = pdf_to_html_pages(content)
         total_doc_pages = len(all_doc_pages)
 
@@ -517,7 +574,7 @@ async def api_pdf_to_word_enqueue(file: UploadFile = File(...)):
     filename = file.filename or "document.pdf"
     if not filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Vui lòng chọn file có định dạng PDF.")
-    content = await file.read()
+    content = await _read_validated_upload(file, "File PDF")
     if not content:
         raise HTTPException(status_code=400, detail="File PDF trống.")
     if not content.lstrip().startswith(b"%PDF-"):
@@ -539,7 +596,7 @@ async def api_word_to_pdf_enqueue(file: UploadFile = File(...)):
     lower_name = filename.lower()
     if not (lower_name.endswith(".docx") or lower_name.endswith(".doc")):
         raise HTTPException(status_code=400, detail="Vui lòng chọn file Word định dạng .docx hoặc .doc.")
-    content = await file.read()
+    content = await _read_validated_upload(file, "File Word")
     if not content:
         raise HTTPException(status_code=400, detail="File Word trống.")
 
@@ -629,7 +686,7 @@ async def api_download_conversion_job(job_id: str):
 @app.post("/api/pdf-to-word")
 async def api_pdf_to_word(file: UploadFile = File(...)):
     try:
-        content = await file.read()
+        content = await _read_validated_upload(file, "File PDF")
         if not (file.filename or "").lower().endswith(".pdf"):
             raise HTTPException(status_code=400, detail="Vui lòng chọn file có định dạng PDF.")
         if not content:
@@ -656,10 +713,12 @@ async def api_pdf_to_word(file: UploadFile = File(...)):
 @app.post("/api/pdf-to-word/parse")
 async def api_pdf_to_word_parse(file: UploadFile = File(...)):
     try:
-        content = await file.read()
+        content = await _read_validated_upload(file, "File PDF")
         parsed_blocks = parse_pdf_to_blocks(content)
         parsed_blocks["original_filename"] = file.filename or "document.pdf"
         return parsed_blocks
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -714,13 +773,14 @@ async def api_remove_pages(
                 or not isinstance(requested_insertions, list)):
             raise HTTPException(status_code=400, detail="Danh sách trang không hợp lệ.")
 
-        content = await file.read()
+        content = await _read_validated_upload(file, "File PDF")
         insertion_uploads = insert_files or []
         insertion_docs = []
         for upload in insertion_uploads:
             if not (upload.filename or "").lower().endswith(".pdf"):
                 raise HTTPException(status_code=400, detail="Trang chèn mới phải là file PDF.")
-            insertion_doc = fitz.open(stream=await upload.read(), filetype="pdf")
+            insertion_data = await _read_validated_upload(upload, "Trang chèn mới")
+            insertion_doc = fitz.open(stream=insertion_data, filetype="pdf")
             if insertion_doc.page_count != 1:
                 insertion_doc.close()
                 raise HTTPException(status_code=400, detail="Mỗi file chèn phải có đúng 1 trang PDF.")
@@ -837,7 +897,8 @@ async def api_extract_pages(
         if not requested:
             raise HTTPException(status_code=400, detail="Chưa chọn trang cần xuất.")
 
-        source = fitz.open(stream=await file.read(), filetype="pdf")
+        source_data = await _read_validated_upload(file, "File PDF")
+        source = fitz.open(stream=source_data, filetype="pdf")
         try:
             if any(page < 1 or page > source.page_count for page in requested):
                 raise HTTPException(status_code=400, detail="Trang cần xuất nằm ngoài file PDF.")
@@ -875,7 +936,7 @@ async def api_split(
     """
     try:
         import fitz, zipfile
-        content = await file.read()
+        content = await _read_validated_upload(file, "File PDF")
         doc = fitz.open(stream=content, filetype="pdf")
         total = doc.page_count
         rotations = json.loads(page_rotations or "{}")
@@ -934,7 +995,7 @@ async def api_pdf_to_images(
     fmt: str = Form("png"),   # "png" or "jpg"
 ):
     try:
-        content = await file.read()
+        content = await _read_validated_upload(file, "File PDF")
         doc = __import__("fitz").open(stream=content, filetype="pdf")
         zoom = dpi / 72
         mat = __import__("fitz").Matrix(zoom, zoom)
@@ -951,6 +1012,8 @@ async def api_pdf_to_images(
             })
         doc.close()
         return {"total": len(images), "images": images}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -960,9 +1023,9 @@ async def api_pdf_to_images(
 async def api_images_to_pdf(files: list[UploadFile] = File(...)):
     try:
         from PIL import Image as PILImage
+        batch_data = await _read_validated_batch_uploads(files)
         pages = []
-        for f in files:
-            data = await f.read()
+        for data in batch_data:
             img = PILImage.open(io.BytesIO(data))
             if img.mode not in ("RGB", "L"):
                 img = img.convert("RGB")
@@ -988,7 +1051,7 @@ async def api_images_to_pdf(files: list[UploadFile] = File(...)):
 async def api_word_to_pdf(file: UploadFile = File(...)):
     """Convert DOCX/DOC to PDF preserving layout, fonts, and multi-page structure."""
     try:
-        content = await file.read()
+        content = await _read_validated_upload(file, "File Word")
         filename = file.filename or "document.docx"
         lower_name = filename.lower()
         if not (lower_name.endswith(".docx") or lower_name.endswith(".doc")):
@@ -1018,7 +1081,7 @@ async def api_convert_image(
 ):
     try:
         from PIL import Image as PILImage
-        content = await file.read()
+        content = await _read_validated_upload(file, "File ảnh")
         img = PILImage.open(io.BytesIO(content)).convert("RGB")
         out = io.BytesIO()
         fmt_map = {"png": "PNG", "jpg": "JPEG", "jpeg": "JPEG", "webp": "WEBP"}
@@ -1032,6 +1095,8 @@ async def api_convert_image(
             out, media_type=mime,
             headers={"Content-Disposition": make_safe_filename_header(f"{base}.{ext}")},
         )
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 

@@ -11,10 +11,12 @@ services:
     envVars:
       - key: CONVERSION_QUEUE_WORKERS
         value: "1"
+      - key: MAX_FREE_FILE_SIZE_MB
+        value: "20"
       - key: GEMINI_API_KEY
         sync: false
       - key: GEMINI_MODELS
-        value: gemini-2.0-flash
+        value: gemini-3.8-flash
       - key: GEMINI_TRANSLATION_WORKERS
         value: "1"
       - key: GEMINI_MIN_REQUEST_INTERVAL_SECONDS
