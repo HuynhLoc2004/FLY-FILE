@@ -1106,6 +1106,7 @@ _PDF2DOCX_ORIG_LINE_MAKE_DOCX = None
 _PDF2DOCX_ORIG_BLOCKS_CLEAN_UP = None
 _PDF2DOCX_ORIG_JOIN_LINES_VERT = None
 _PDF2DOCX_ORIG_CREATE_SECTION = None
+_PDF2DOCX_ORIG_IS_SIMPLE_STRUCTURE = None
 
 _HYPHEN_WRAP_RE = re.compile(
     r"([A-Za-zÀ-ỹ]{2,})-(?:\u00ad|\s)+(?!(?:and|or|to|for|of|in)\b)([a-zà-ỹ]{2,})"
@@ -1445,7 +1446,7 @@ def _split_line_at_wide_gaps(line) -> list:
             continue
         chars = list(getattr(sp, "chars", None) or [])
         ref_sz = max(float(getattr(sp, "size", 10.0) or 10.0), 6.0)
-        split_thresh = max(12.0, ref_sz * 1.35)
+        split_thresh = max(19.0, ref_sz * 2.0)
 
         if segments[-1]:
             prev_sp = segments[-1][-1]
@@ -1533,7 +1534,7 @@ def _is_unicode_word_or_start_punct(ch: str) -> bool:
 
 
 def _install_pdf2docx_section_hook() -> None:
-    global _PDF2DOCX_ORIG_PARSE_SECTION, _PDF2DOCX_ORIG_ADJUST_LAST_WORD, _PDF2DOCX_ORIG_PARSE_LINE_BREAK, _PDF2DOCX_ORIG_SPANS_RESTORE, _PDF2DOCX_ORIG_TEXTBLOCK_PARSE_ALIGNMENT, _PDF2DOCX_ORIG_TEXTBLOCK_PARSE_HSPACE, _PDF2DOCX_ORIG_LINE_MAKE_DOCX, _PDF2DOCX_ORIG_BLOCKS_CLEAN_UP, _PDF2DOCX_ORIG_JOIN_LINES_VERT, _PDF2DOCX_ORIG_CREATE_SECTION
+    global _PDF2DOCX_ORIG_PARSE_SECTION, _PDF2DOCX_ORIG_ADJUST_LAST_WORD, _PDF2DOCX_ORIG_PARSE_LINE_BREAK, _PDF2DOCX_ORIG_SPANS_RESTORE, _PDF2DOCX_ORIG_TEXTBLOCK_PARSE_ALIGNMENT, _PDF2DOCX_ORIG_TEXTBLOCK_PARSE_HSPACE, _PDF2DOCX_ORIG_LINE_MAKE_DOCX, _PDF2DOCX_ORIG_BLOCKS_CLEAN_UP, _PDF2DOCX_ORIG_JOIN_LINES_VERT, _PDF2DOCX_ORIG_CREATE_SECTION, _PDF2DOCX_ORIG_IS_SIMPLE_STRUCTURE
     with _PDF2DOCX_HOOK_LOCK:
         if _PDF2DOCX_ORIG_PARSE_SECTION is None:
             from pdf2docx.page.RawPage import RawPage
@@ -1641,7 +1642,87 @@ def _install_pdf2docx_section_hook() -> None:
                             cur_row_lines = [ln for ln in lines if ln.in_same_row(ref_line)]
                             row_y1 = max(_v_bdy(ln)[1] for ln in cur_row_lines)
                             v_dist = round(_v_bdy(blk)[0] - row_y1, 2)
-                            if v_dist <= ref_dis + 1.2 and ref_dis <= max_line_spacing_ratio * _line_h(ref_line):
+
+                            def _row_meta(r_lines):
+                                txt_parts = []
+                                bold_chars = 0
+                                italic_chars = 0
+                                total_chars = 0
+                                has_math_font = False
+                                for rl in r_lines:
+                                    for sp in getattr(rl, "spans", []):
+                                        t = (getattr(sp, "text", "") or "").strip()
+                                        if not t:
+                                            continue
+                                        txt_parts.append(t)
+                                        n_ch = len(t)
+                                        total_chars += n_ch
+                                        fn = (getattr(sp, "font", "") or "").lower()
+                                        flags = int(getattr(sp, "flags", 0) or 0)
+                                        if (flags & 16) or "bold" in fn or "cmbx" in fn:
+                                            bold_chars += n_ch
+                                        if (flags & 2) or "italic" in fn or "oblique" in fn or "cmti" in fn:
+                                            italic_chars += n_ch
+                                        if "math" in fn or "symbol" in fn or "cmmi" in fn or "cmsy" in fn:
+                                            has_math_font = True
+                                full_t = " ".join(txt_parts).strip()
+                                all_bold = total_chars > 0 and bold_chars >= total_chars * 0.85
+                                all_italic = total_chars > 0 and italic_chars >= total_chars * 0.85
+                                return full_t, all_bold, all_italic, has_math_font
+
+                            cur_t, cur_bold, cur_ital, cur_math = _row_meta(cur_row_lines)
+                            nxt_t, nxt_bold, nxt_ital, nxt_math = _row_meta([blk])
+                            cur_lh = _line_h(ref_line)
+                            nxt_lh = _line_h(blk)
+
+                            caption_start = bool(re.match(r"^(?:Fig\.?|Figure|TABLE|Hình|Bảng)\s*[\dIVX]+[\.\:]?\s*", nxt_t, re.I))
+                            cur_was_caption = any(
+                                re.match(r"^(?:Fig\.?|Figure|TABLE|Hình|Bảng)\s*[\dIVX]+", " ".join(getattr(ln, "text", "").split()), re.I)
+                                for ln in lines[:2]
+                            ) and cur_ital
+                            bracket_ref_start = bool(
+                                re.match(r"^\[\d{1,3}\]\s+[A-ZÀ-Ỹ\"\(]", nxt_t)
+                                and re.search(r"[\.!\?:\)\"”]\s*$", cur_t)
+                            )
+                            num_paren_item_start = bool(re.match(r"^\d{1,3}\)\s*[A-ZÀ-Ỹ\"\(]", nxt_t))
+                            nxt_item_start = bool(
+                                bracket_ref_start
+                                or num_paren_item_start
+                                or re.match(r"^(?:[A-Z]\.(?=[A-ZÀ-Ỹ][a-zà-ỹ]{1,}|\s+[A-ZÀ-Ỹ])|[IVX]+\.\s+[A-Z0-9]|[•\-–]\s+)", nxt_t)
+                            )
+                            cur_is_heading = bool(
+                                re.match(r"^(?:[IVX]+\.\s+[A-Z0-9]|[A-Z]\.\s+[A-Z]|TABLE\s+[IVX\d]+)", cur_t)
+                                or (len(cur_t) >= 4 and cur_t.isupper() and any(ch.isalpha() for ch in cur_t))
+                            )
+                            nxt_is_heading_cont = bool(
+                                (nxt_bold and cur_bold)
+                                or (cur_t.isupper() and nxt_t.isupper() and any(ch.isalpha() for ch in nxt_t))
+                            )
+                            math_start = bool(
+                                cur_t.endswith(":")
+                                and (nxt_math or ("=" in nxt_t and any(op in nxt_t for op in ("(", "∑", "√", "‖", "/"))) or re.search(r"\(\d+\)\s*$", nxt_t))
+                            )
+                            heading_break = (
+                                caption_start
+                                or (cur_was_caption and not nxt_ital)
+                                or nxt_item_start
+                                or math_start
+                                or (cur_math and not nxt_math and not nxt_t.startswith(("where", "with", "‖")))
+                                or (cur_is_heading and not nxt_is_heading_cont)
+                            )
+
+                            same_heading_style = (
+                                abs(cur_lh - nxt_lh) <= 2.0
+                                and (
+                                    (cur_bold and nxt_bold)
+                                    or (cur_ital and nxt_ital)
+                                    or (cur_t.isupper() and nxt_t.isupper())
+                                )
+                            )
+                            allowed_gap = max(ref_dis + 1.2, cur_lh * 0.34) if same_heading_style else (ref_dis + 1.2)
+                            if heading_break:
+                                start_new = True
+                            elif v_dist <= allowed_gap and (ref_dis <= max_line_spacing_ratio * cur_lh or same_heading_style):
                                 start_new = False
                             else:
                                 start_new = True
@@ -1753,14 +1834,20 @@ def _install_pdf2docx_section_hook() -> None:
 
                     same_row = line.in_same_row(nxt_line)
                     if delete_end_line_hyphen and not same_row:
-                        while len(end_chars) >= 2 and end_chars[-1].c == " " and end_chars[-2].c == "-":
+                        _hyphen_chars = ("-", "\u2010", "\u2011", "\u00ad")
+                        while len(end_chars) >= 2 and end_chars[-1].c == " " and end_chars[-2].c in _hyphen_chars:
                             end_chars[-1].c = ""
                             end_chars.pop()
                         end_c = end_chars[-1].c if end_chars else ""
                         nxt_c = next((ch.c for ch in start_chars if ch.c != " "), "")
-                        if end_c.endswith("-") and nxt_c and nxt_c[0].islower():
+                        if end_c and end_c[-1] in _hyphen_chars and nxt_c and nxt_c[0].islower():
                             setattr(line, "_fly_hyphen_joined", True)
                             end_chars[-1].c = ""
+                            while start_chars and start_chars[0].c == " ":
+                                start_chars[0].c = ""
+                                start_chars.pop(0)
+                            if hasattr(nxt_line, "tab_stop"):
+                                nxt_line.tab_stop = 0
                             continue
 
                     end_c = end_chars[-1].c if end_chars else ""
@@ -1839,12 +1926,11 @@ def _install_pdf2docx_section_hook() -> None:
                 )
                 if len(rows) == 1:
                     r0 = rows[0]
-                    # A stretched single-row continuation from a justified line (not table headers)
-                    if len(r0) >= 3 and max_row_gap < max(34.0, block_w * 0.20):
-                        full_line_txt = " ".join(ln.text.strip() for ln in r0)
-                        if re.search(r"(https?://|Available:|DOI:|^\[\d+\])", full_line_txt, re.I) or (
-                            full_line_txt and full_line_txt[0].islower()
-                        ):
+                    # A single stretched/justified title, heading, or continuation line shouldn't inject <w:tab/>
+                    # unless a rightmost tag like "(1)" or "(2)" is intentionally pushed to the far right margin.
+                    if len(r0) >= 2 and max_row_gap < max(36.0, block_w * 0.16):
+                        last_txt = (r0[-1].text or "").strip()
+                        if not re.fullmatch(r"\(\d{1,3}\)", last_txt):
                             return True
                     return False
 
@@ -1853,7 +1939,8 @@ def _install_pdf2docx_section_hook() -> None:
                     for r in rows
                     if len(r) == 1 and abs(r[0].bbox[idx1] - r[0].bbox[idx0]) >= block_w * 0.70
                 )
-                if (full_rows >= 1 or is_bib_or_numbered) and max_row_gap < max(38.0, block_w * 0.22):
+                has_multi_word_justified_row = any(len(r) >= 3 for r in rows)
+                if (full_rows >= 1 or is_bib_or_numbered or has_multi_word_justified_row) and max_row_gap < max(36.0, block_w * 0.22):
                     return True
                 return False
 
@@ -1879,9 +1966,20 @@ def _install_pdf2docx_section_hook() -> None:
 
                 idx0, idx1, f = text_direction_param
                 rows = self.lines.group_by_physical_rows()
-                eff_sep = line_separate_threshold
-                if _looks_like_stretched_flow_block(self, rows, idx0, idx1, f):
-                    eff_sep = max(line_separate_threshold, 42.0)
+                is_stretched = _looks_like_stretched_flow_block(self, rows, idx0, idx1, f)
+                eff_sep = max(line_separate_threshold, 42.0) if is_stretched else line_separate_threshold
+
+                # Allow minor baseline jitter (<= 8pt) on centered headings/titles before falling back to NONE+Tabs
+                row_mids = [((r[0].bbox[idx0] + r[-1].bbox[idx1]) / 2.0) for r in rows if r]
+                parent_mid = (bbox[idx0] + bbox[idx1]) / 2.0
+                looks_centered = (
+                    bool(row_mids)
+                    and len(rows) <= 4
+                    and max(abs(m - parent_mid) for m in row_mids) <= 16.0
+                    and (max(row_mids) - min(row_mids)) <= 8.0
+                    and (rows[0][0].bbox[idx0] - bbox[idx0]) * f >= 12.0
+                )
+                eff_center_thresh = max(lines_center_aligned_threshold, 8.5) if looks_centered else lines_center_aligned_threshold
 
                 align = _PDF2DOCX_ORIG_TEXTBLOCK_PARSE_ALIGNMENT(
                     self,
@@ -1890,12 +1988,30 @@ def _install_pdf2docx_section_hook() -> None:
                     eff_sep,
                     lines_left_aligned_threshold,
                     lines_right_aligned_threshold,
-                    lines_center_aligned_threshold,
+                    eff_center_thresh,
                 )
+                txt = self.text.strip()
+                if align == TextAlignment.NONE and is_stretched:
+                    if looks_centered:
+                        align = TextAlignment.CENTER
+                        self.left_space = 0.0
+                        self.right_space = 0.0
+                    else:
+                        block_w = max(abs(self.bbox[idx1] - self.bbox[idx0]), 1.0)
+                        wide_lines = sum(
+                            1 for r in rows if r and abs(r[-1].bbox[idx1] - r[0].bbox[idx0]) >= block_w * 0.72
+                        )
+                        has_url = bool(re.search(r"(https?://|Available:|DOI:|arXiv:)", txt, re.I))
+                        if len(rows) >= 3 and wide_lines >= 2 and not has_url:
+                            align = TextAlignment.JUSTIFY
+                        else:
+                            align = TextAlignment.LEFT
+                # Bibliography items [N] must never accidentally become centered paragraphs
+                if align == TextAlignment.CENTER and re.match(r"^\[\d{1,3}\]", txt):
+                    align = TextAlignment.LEFT
                 # Switch stretched reference entries with embedded URLs from JUSTIFY -> LEFT
                 # so short lines right before a wrapped URL don't stretch giant word gaps.
                 if align == TextAlignment.JUSTIFY:
-                    txt = self.text.strip()
                     if re.match(r"^\[\d{1,3}\]", txt) and re.search(r"(https?://|Available:|DOI:|arXiv:)", txt, re.I):
                         align = TextAlignment.LEFT
                 return align
@@ -1928,6 +2044,37 @@ def _install_pdf2docx_section_hook() -> None:
 
             TextBlock._parse_alignment = _dispatch_parse_alignment
             TextBlock.parse_horizontal_spacing = _dispatch_parse_hspace
+
+        if _PDF2DOCX_ORIG_IS_SIMPLE_STRUCTURE is None:
+            from pdf2docx.table.TablesConstructor import TablesConstructor
+
+            _PDF2DOCX_ORIG_IS_SIMPLE_STRUCTURE = TablesConstructor._is_simple_structure
+
+            def _dispatch_is_simple_structure(lines):
+                if _PDF2DOCX_ORIG_IS_SIMPLE_STRUCTURE(lines):
+                    return True
+                if not getattr(_PDF2DOCX_TLS, "preserve_two_columns", False):
+                    return False
+                phys_rows = lines.group_by_physical_rows()
+                cols = lines.group_by_columns()
+                row_gaps = [
+                    float(r[k].bbox[0]) - float(r[k - 1].bbox[2])
+                    for r in phys_rows
+                    if len(r) > 1
+                    for k in range(1, len(r))
+                ]
+                # A single borderless, unshaded row is stretched/justified text unless it is
+                # a compact <=3-col header row with wide column corridors (>=25pt).
+                if len(phys_rows) <= 1:
+                    if len(cols) >= 4 or not row_gaps or max(row_gaps) < 25.0:
+                        return True
+                    return False
+                if len(phys_rows) <= 3 and len(cols) >= 4:
+                    if row_gaps and max(row_gaps) < 22.0:
+                        return True
+                return False
+
+            TablesConstructor._is_simple_structure = staticmethod(_dispatch_is_simple_structure)
 
 
 def _set_paragraph_tiny_mark_height(paragraph) -> None:

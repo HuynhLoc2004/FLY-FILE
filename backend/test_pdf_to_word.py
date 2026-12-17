@@ -457,6 +457,50 @@ class PdfToWordContentTests(unittest.TestCase):
         self.assertIn("A. Local Check", joined)
         self.assertIn("1) First Item", joined)
 
+    def test_justified_prose_and_mid_line_citations_never_split_into_fake_tables_or_tabs(self):
+        pdf = fitz.open()
+        pg = pdf.new_page(width=595, height=842)
+        # Centered 2-line title with slight x-center jitter (~2.5pt)
+        pg.insert_text((70.0, 58.0), "Development of an Integrated Virtual Heritage", fontsize=16, fontname="tibo")
+        pg.insert_text((235.0, 79.0), "Digital Museum", fontsize=16, fontname="tibo")
+
+        # Left column: heading + justified body where word gaps are 14pt + mid-line [8]. wrap
+        pg.insert_text((110.0, 120.0), "I. INTRODUCTION", fontsize=10, fontname="tibo")
+        words = ["severe", "parallax", "displacement", "and", "ghosting", "seams."]
+        x = 46.0
+        for w in words:
+            pg.insert_text((x, 140.0), w, fontsize=9.5, fontname="tiro")
+            x += fitz.get_text_length(w, fontname="tiro", fontsize=9.5) + 14.0
+        pg.insert_text((46.0, 152.0), "WebGL pipeline with Three.js [7],", fontsize=9.5, fontname="tiro")
+        pg.insert_text((46.0, 164.0), "[8]. It renders panoramic scenes.", fontsize=9.5, fontname="tiro")
+
+        # Right column: bibliography items separated after sentence-ending period
+        pg.insert_textbox(
+            fitz.Rect(312, 120, 552, 260),
+            '[12] Node.js Foundation, "Documentation," 2024.\nAvailable: https://nodejs.org.\n[13] PostgreSQL Group, "SQL Engine," 2024.\nAvailable: https://www.postgresql.org/docs/16.',
+            fontsize=8.5,
+            fontname="tiro",
+        )
+        pdf_bytes = pdf.tobytes()
+        pdf.close()
+
+        docx_bytes = convert_pdf_bytes_to_docx_bytes(pdf_bytes)
+        wdoc = Document(io.BytesIO(docx_bytes))
+        self.assertEqual(len(wdoc.tables), 0)
+        total_tabs = sum(len(p._p.xpath(".//w:tab")) for p in wdoc.paragraphs)
+        self.assertEqual(total_tabs, 0)
+
+        para_texts = [p.text.strip() for p in wdoc.paragraphs if p.text.strip()]
+        joined = "\n".join(para_texts)
+        self.assertIn("I. INTRODUCTION", joined)
+        # Heading must stay separate from body paragraph
+        self.assertFalse(any("I. INTRODUCTION" in t and "severe" in t for t in para_texts))
+        # Wrapped mid-sentence "[8]. It renders..." must stay in same paragraph as "Three.js [7],"
+        self.assertTrue(any("Three.js [7]," in t and "[8]. It renders" in t for t in para_texts))
+        # Distinct bibliography entries [12] and [13] must be separate paragraphs
+        self.assertTrue(any(t.startswith("[12]") and "[13]" not in t for t in para_texts))
+        self.assertTrue(any(t.startswith("[13]") for t in para_texts))
+
 
 if __name__ == "__main__":
     unittest.main()
